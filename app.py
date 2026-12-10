@@ -241,7 +241,7 @@ async function updCheck(){try{const j=await (await api("/update/status")).json()
 $("updBtn").onclick=async()=>{$("updBtn").disabled=true;$("updMsg").textContent="Обновляю, программа сама перезапустится…";
   try{const j=await jpost("/update/install",{}); if(!j.ok){$("updMsg").textContent=j.error||"Не получилось";$("updBtn").disabled=false;}
   else{$("updMsg").textContent="Готово, перезапускаюсь…"; setTimeout(()=>{document.body.innerHTML="<main><h1>Обновлено</h1><p class='sub'>Программа перезапускается. Если окно не появилось за 10 секунд — откройте программу снова.</p></main>"},800);}}catch(e){}};
-updCheck(); setInterval(updCheck,3600000);
+updCheck(); setTimeout(updCheck,8000); setInterval(updCheck,600000); window.addEventListener("focus",updCheck);
 window.addEventListener("pagehide",()=>{navigator.sendBeacon("/bye?t="+TOKEN)});
 setInterval(()=>api("/ping").catch(()=>{}),4000); api("/ping").catch(()=>{}); loadLib();
 </script></body></html>"""
@@ -292,6 +292,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             STATE["last_ping"], STATE["seen"], STATE["bye_at"] = time.time(), True, None
             return self._send(200, {"ok": True})
         if path == "/update/status":
+            if not UPD["info"] and time.time() - UPD["checked"] > 300:     # не ждём 4 часа: проверяем, если давно не спрашивали
+                UPD["checked"] = time.time()
+                UPD["info"] = updater.check()
             i = UPD["info"]
             return self._send(200, {"current": updater.VERSION, "available": bool(i), "version": (i or {}).get("version"), "notes": (i or {}).get("notes", "")})
         if path == "/library":
@@ -462,6 +465,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def update_loop():
     """Раз в несколько часов спрашиваем только «какая версия последняя». Ничего с компьютера не отправляется."""
     while True:
+        UPD["checked"] = time.time()
         info = updater.check()
         if info:
             UPD["info"] = info
