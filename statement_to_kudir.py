@@ -751,6 +751,18 @@ def _classify(op, ref, bank):
         flags.append("новый контрагент — раньше такого не встречала, название записано как в выписке; проверь")
         return short_name(op["cp_name"])
 
+    # --- возвраты: отдельная строка на дату возврата, сумма со знаком минус ---
+    if "возврат" in p and op["credit"] and not has(p, ["возврат займа", "возврат процентов", "возврат кредита"]):
+        row.update(E="Признан расход: " + op["purpose"], F=org(), N=-amount, K=None, J="-")
+        flags.append("возврат нам: деньги вернули нам — записано отрицательной суммой в расходах (уменьшает расходы); "
+                     "проверь, к какому платежу относится (в строке исходного платежа бухгалтер ставит пометку)")
+        return row, flags
+    if "возврат" in p and op["debit"] and not has(p, ["возврат займа", "возврат процентов", "возврат кредита", "возврат основного долга"]):
+        row.update(E="Признан доход: " + op["purpose"], F=org(), K=-amount, N=None, J="-")
+        flags.append("возврат от нас: мы вернули деньги — записано отрицательной суммой в доходах (уменьшает доходы); "
+                     "проверь, к какому платежу относится (в строке исходного платежа бухгалтер ставит пометку)")
+        return row, flags
+
     # --- доходы ---
     if op["credit"]:
         found = sorted((p.index(key), name) for key, name in PRODUCTS if key in p)   # в порядке упоминания
@@ -867,6 +879,49 @@ def _classify(op, ref, bank):
     return row, flags
 
 
+ROW_RED = "возврат — проверь период"
+REF_RE = re.compile(r"(?:№|n|no\.?|пп|п/п)\s*(\d+)\s*от\s*(\d\d\.\d\d\.(?:\d{4}|\d\d))", re.I)
+
+
+def _parse_date(s):
+    d, m, y = s.split(".")
+    return datetime.datetime(int(y) + (2000 if len(y) == 2 else 0), int(m), int(d))
+
+
+def check_refund_periods(items, all_ops, have):
+    """Возврат вносится минусом, только если исходный платёж и возврат — в одном календарном году. Иначе (или если исходный платёж не нашли)
+    строка красится целиком: с ней разбирается человек. Возвращает число помеченных строк."""
+    marked = 0
+    for op, row, flags in items:
+        if not any(f.startswith(("возврат нам:", "возврат от нас:")) for f in flags):
+            continue
+        when = _parse_date(op["date"])
+        origin = None
+        m = REF_RE.search(op["purpose"])
+        if m:
+            origin = _parse_date(m.group(2))
+            no = m.group(1)
+        else:
+            nums = re.findall(r"(?:№|n)\s*(\d+)", op["purpose"], re.I)
+            no = nums[0] if nums else None
+        if origin is None and no:
+            cands = [_parse_date(r["date"]) for r in (have or {}).get(("№", no), []) if r.get("date")]
+            cands += [_parse_date(o["date"]) for o in all_ops if str(o["docno"]) == no and o is not op]
+            cands = [c for c in cands if c <= when]
+            origin = max(cands) if cands else None
+        if origin is None:
+            flags.append(ROW_RED + ": исходный платёж не нашла (в назначении нет номера и даты, в КУДиР и выписке тоже) — "
+                         "проверь, что возврат в том же календарном году, что и платёж")
+            marked += 1
+        elif origin.year != when.year:
+            flags.append(ROW_RED + f": исходный платёж от {origin:%d.%m.%Y}, возврат {when:%d.%m.%Y} — разные календарные годы; "
+                         "разберись, как это отразить")
+            marked += 1
+        else:
+            flags.append(f"возврат: исходный платёж от {origin:%d.%m.%Y} — в том же календарном году, отрицательная сумма верна")
+    return marked
+
+
 def skip_reason(op, own_inns):
     """Почему операция не идёт в КУДиР (или None, если идёт)."""
     p = op["purpose"].lower()
@@ -931,6 +986,7 @@ def kudir_rows(path):
                        comment=ws.cell(r, cols["comment"]).value if cols.get("comment") else None)
             out[(str(c), row["amt"])].append(row)
             out[(str(c), date_s)].append(row)
+            out[("№", str(c).strip())].append(dict(row, date=date_s, bank=str(ws.cell(r, 9).value or "").strip()))
     return out
 
 
@@ -1078,6 +1134,8 @@ def template_layout(ws):
     L["O"] = find(lambda h: "налич" in h and "безнал" not in h)
     L["P"] = find(lambda h: h.startswith("документы"))
     L["Q"] = find(lambda h: h.startswith("комментар"))
+    if not L["J"] and L["I"] and L["K"] and L["K"] - L["I"] == 2:      # у части КУДиР над колонкой «Дата документа/срок» нет заголовка — она стоит между «Банк» и «Доходы»
+        L["J"] = L["I"] + 1
     L["_head"] = head_row
     return L
 
@@ -1085,7 +1143,7 @@ def template_layout(ws):
 def note_targets(note):
     """Какие столбцы КУДиР надо подсветить для этого замечания (ключи колонок: C, D, E, F, H, I, K, N...)."""
     n = note.lower()
-    rules = [("организация узнана", "F"), ("по прошлым правкам", "E"), ("новый контрагент", "F"), ("субсидия/грант", "FH"), ("не понял", "E"), ("единый налоговый", "EH"),
+    rules = [(ROW_RED.split(" ")[0] + " — проверь период", "E"), ("возврат: исходный", "E"), ("возврат нам:", "N"), ("возврат от нас:", "K"), ("организация узнана", "F"), ("по прошлым правкам", "E"), ("новый контрагент", "F"), ("субсидия/грант", "FH"), ("не понял", "E"), ("единый налоговый", "EH"),
              ("погашение комиссии", "E"), ("комиссия:", "BI"), ("нужна ли операция", "E"), ("оплата картой", "E"), ("круглая сумма", "E"),
              ("погашение задолженности", "E"), ("бухгалтерские услуги", "N"), ("аренда транспорта", "E"),
              ("по реестру", "E"), ("допиши расшифровку", "H"), ("основное средство", "CD"), ("ремонт:", "EH"),
@@ -1100,7 +1158,7 @@ def note_targets(note):
 def cell_marks(flags, diffs_, infos_):
     """{ключ колонки: 'red'|'yellow'} и общий уровень строки. Красный — не распознано или отличается от КУДиР."""
     marks = {}
-    for note, level in [(f, "red" if f.startswith(("не распознано", "не понял", NEEDED)) else "yellow") for f in flags] \
+    for note, level in [(f, "red" if f.startswith(("не распознано", "не понял", NEEDED, ROW_RED)) else "yellow") for f in flags] \
             + [(d, "red") for d in diffs_] + [(i, "yellow") for i in infos_]:
         for col in note_targets(note):
             if marks.get(col) != "red":
@@ -1109,6 +1167,7 @@ def cell_marks(flags, diffs_, infos_):
 
 
 # ───────────────────────── 5. Запись в КУДиР ─────────────────────────
+NEG_FORMAT = "#,##0.00_ ;[Red]\\-#,##0.00\\ "          # как у бухгалтеров для возвратов: красный минус вплотную к числу
 YELLOW = "FFF2CC"
 RED = "F8CBAD"
 NOTE_TITLES = ("ЗАМЕЧАНИЯ (вне таблицы КУДиР)", "ИНН", "Назначение платежа (из выписки)")
@@ -1215,6 +1274,15 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
             sys.exit(f"В КУДиР нет листа «{half} полугодие» — не знаю, куда вносить строки за {'январь–июнь' if half == 1 else 'июль–декабрь'}.")
         ws = halves[half]
         L = template_layout(ws)
+        if L.get("J") and L.get("I") and not ws.cell(L["_head"], L["J"]).value and not ws.cell(L["_head"] + 1, L["J"]).value:
+            hc = ws.cell(L["_head"], L["J"])                     # у колонки нет названия — подписываем «Дата» (как столбец срока/даты документа)
+            if isinstance(hc, openpyxl.cell.cell.MergedCell):
+                hc = next((ws.cell(m.min_row, m.min_col) for m in ws.merged_cells.ranges if hc.coordinate in m), hc)
+            if not isinstance(hc, openpyxl.cell.cell.MergedCell):
+                hc.value = "Дата"
+                hc._style = copy(ws.cell(L["_head"], L["I"])._style)
+                if not any(hc.coordinate in m for m in ws.merged_cells.ranges) and any(ws.cell(L["_head"], L["I"]).coordinate in m for m in ws.merged_cells.ranges):
+                    ws.merge_cells(start_row=L["_head"], start_column=L["J"], end_row=L["_head"] + 1, end_column=L["J"])
         first = L["_head"] + 2
         table_last = max(v for k, v in L.items() if k != "_head" and isinstance(v, int))
         head = L["_head"]
@@ -1253,6 +1321,8 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
         def fill(r, op, row, flags, mid, token):
             for col, st in styles.items():
                 ws.cell(r, col)._style = copy(st)
+                if "\\-* " in (ws.cell(r, col).number_format or ""):      # минус отрицательных сумм — вплотную к числу, а не у левого края
+                    ws.cell(r, col).number_format = ws.cell(r, col).number_format.replace("\\-* ", "_-* \\-")
             ws.row_dimensions[r].height = None
             for key in "BCDEFGHIJKLNPQ":
                 if L.get(key):
@@ -1260,17 +1330,29 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
             if L.get("M") and L.get("N") and L.get("O"):
                 n_, o_ = openpyxl.utils.get_column_letter(L["N"]), openpyxl.utils.get_column_letter(L["O"])
                 ws.cell(r, L["M"]).value = f"=SUM({n_}{r}:{o_}{r})"
+            for key in "DJ":                         # даты — только дата, без времени (формат как в колонке «Дата»)
+                if L.get(key) and isinstance(row.get(key), datetime.datetime):
+                    ws.cell(r, L[key]).number_format = ws.cell(proto, L["D"]).number_format
+            for key in "KLMN":                       # возврат: отрицательная сумма — красным, минус вплотную к числу (как у бухгалтеров)
+                v = row.get(key) if key != "M" else row.get("N")
+                if L.get(key) and isinstance(v, (int, float, Decimal)) and v < 0:
+                    ws.cell(r, L[key]).number_format = NEG_FORMAT
             notes = list(flags) + diffs.get(id(op), []) + infos.get(id(op), [])
             if mid:
                 for col in range(1, table_last + 1):
                     ws.cell(r, col).fill = lilac
+            if any(f.startswith(ROW_RED) for f in flags):                    # возврат в другом году: красим строку целиком
+                for col in range(1, table_last + 1):
+                    ws.cell(r, col).fill = red
             if notes:
                 marks = cell_marks(flags, diffs.get(id(op), []), infos.get(id(op), []))
                 for key, level in marks.items():
                     if L.get(key):
-                        ws.cell(r, L[key]).fill = red if level == "red" else yellow
+                        ws.cell(r, L[key]).fill = red if (level == "red" or any(f.startswith(ROW_RED) for f in flags)) else yellow
                 for f in flags:                      # комментарий прямо в ячейке: что новое и как записано
-                    if f.startswith(NEEDED):
+                    if f.startswith(ROW_RED):
+                        key, txt = "E", "Возврат: " + f.split(": ", 1)[1]
+                    elif f.startswith(NEEDED):
                         key, txt = "E", "Бухгалтеру: проверь, нужна ли эта операция в КУДиР.\n" + f.split(": ", 1)[1]
                     elif f.startswith("не распознано — такого назначения"):
                         key, txt = "E", "Раньше такого назначения не встречала. Записала как в выписке:\n«" + op["purpose"][:300] + "»"
@@ -1348,13 +1430,20 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
                 next_r = next((x for x in range(r + 1, end + 1) if isinstance(ws.cell(x, L["D"]).value, datetime.datetime)), None)
 
                 def ref(x):
-                    return f"№ {ws.cell(x, L['C']).value} от {ws.cell(x, L['D']).value:%d.%m.%Y}" if x else "начала таблицы"
-                src = f"{BANK_NAME.get(op.get('bank'), '')}, выписка «{op.get('src', '')}», платёж № {op['docno']} от {op['date']}"
+                    return ((f"№ {ws.cell(x, L['C']).value} от " if ws.cell(x, L['C']).value not in (None, "") else "строкой без № от ") + f"{ws.cell(x, L['D']).value:%d.%m.%Y}") if x else "начала таблицы"
+                src = (f"справка о принадлежности сумм ЕНП «{op.get('src', '')}», списание с ЕНС от {op['date']}" if op.get("ens")
+                       else f"{BANK_NAME.get(op.get('bank'), '')}, выписка «{op.get('src', '')}», платёж № {op['docno']} от {op['date']}")
                 text = f"Вставлена по дате между записями {ref(prev_r)} и {ref(next_r) if next_r else 'концом таблицы'}. Источник: {src}."
                 c.value = text + (" " + c.value[c.value.index("§", 1) + 2:] if c.value.index("§", 1) + 2 < len(c.value) else "")
                 cm = openpyxl.comments.Comment("Добавлено программой по дате.\nИсточник: " + src, "Выписки → КУДиР")
                 cm.width, cm.height = 330, 110
                 ws.cell(r, L["C"]).comment = cm
+    try:
+        razb_notes = update_razbivka(wb, base_path, items, skipped)
+    except Exception as e:  # noqa: BLE001
+        razb_notes = [f"Лист «Разбивка» не обновлён из-за ошибки: {type(e).__name__}: {e} — обнови его вручную"]
+    for n in razb_notes:
+        info_out.append(n)
     _skipped_sheet(wb, skipped)
     _summary_sheet(wb, summaries, info_out)
     del wb["Сверка"]          # лист «Сверка» в файле не нужен: итоги сверки печатаются в отчёте программы
@@ -1474,7 +1563,7 @@ def _skipped_sheet(wb, skipped):
     for old in ("Не вошло в черновик", "Сверка"):          # листы прошлого запуска (КУДиР уже мог быть результатом программы): пересоздаём
         if old in wb.sheetnames:
             del wb[old]
-    ens = [x for x in skipped if x[1] == ENS_REASON]
+    ens = [x for x in skipped if x[1] == ENS_REASON or x[1].startswith(ENS_PREFIX)]
     if "ЕНС" in wb.sheetnames:                             # лист ЕНС накапливается: прежние платежи остаются, новые дописываются
         have = {(op["date"], str(op["docno"]), op["debit"] or op["credit"]) for op, _ in ens}
         for row in wb["ЕНС"].iter_rows(min_row=2, values_only=True):
@@ -1488,11 +1577,11 @@ def _skipped_sheet(wb, skipped):
             have.add(key)
             ens.append((dict(date=str(row[0]), docno=str(row[1] or ""), debit=Decimal(str(row[2])) if row[2] else None,
                              credit=Decimal(str(row[3])) if row[3] else None, bank_text=row[4] or "", cp_name=row[5] or "",
-                             purpose=row[6] or ""), ENS_REASON))
+                             purpose=row[6] or ""), row[7] or ENS_REASON))
         del wb["ЕНС"]
     if ens:
         _skipped_sheet_one(wb, ens, "ЕНС", "Пояснение")
-    _skipped_sheet_one(wb, [x for x in skipped if x[1] != ENS_REASON], "Не вошло в черновик", "Почему пропущено")
+    _skipped_sheet_one(wb, [x for x in skipped if not (x[1] == ENS_REASON or x[1].startswith(ENS_PREFIX))], "Не вошло в черновик", "Почему пропущено")
 
 
 def _skipped_sheet_one(wb, skipped, title, last_head):
@@ -1516,6 +1605,8 @@ def _skipped_sheet_one(wb, skipped, title, last_head):
 
     def dkey(x):
         d = x[0]["date"]
+        if title == "ЕНС":                       # лист ЕНС — просто по датам, последняя операция внизу
+            return (d[6:] + d[3:5] + d[:2], x[1])
         return (x[1], d[6:] + d[3:5] + d[:2])
 
     for op, reason in sorted(skipped, key=dkey):
@@ -1561,6 +1652,580 @@ def write_draft(items, skipped, path, diffs=None, infos=None, base=None, summari
     write_into_kudir(base, items, skipped, path, diffs or {}, infos or {}, summaries or [])
 
 
+
+# ───────────────────────── ЕНС: справка о принадлежности сумм ЕНП (КНД 1120502) ─────────────────────────
+ENS_KBK_RE = re.compile(r"(\d\d\.\d\d\.\d{4})\s*(\d+\.\d\d)\s+(18\d{18})\s+(\d{8})\s*(\d\d\.\d\d\.\d{4})?")
+ENS_REFUND_KBK = "18201061201010000610"          # «возвращено на р/с»: деньги с ЕНС вернули на счёт
+ENS_BUSINESS = {                                  # КБК, которые вносятся в КУДиР: (порядок, «Содержание операции», «Расшифровка»)
+    "18210201000010000160": (1, "Признан расход: уплачены страховые взносы, распределяемые по видам страхования на ОПС, ОМС и ОСС (зачтено с ЕНС)", "за работников"),
+    "18210202000010000160": (0, "Признан расход: уплачены страховые взносы в совокупном фиксированном размере (зачтено с ЕНС)", "за ИП за {year}г"),
+    "18210102010010000110": (2, "Признан расход: уплачен НДФЛ агента (зачтено с ЕНС)", "за работников \n(НДФЛ)"),
+    "18210102210010000110": (3, "Признан расход: уплачен НДФЛ с доходов в районах с особыми условиями 13%  (зачтено с ЕНС)", "за работников \n(НДФЛ  рк)"),
+}
+ENS_TYPE_WORDS = [("совокупном фиксированном", "18210202000010000160"), ("распределяемые по видам", "18210201000010000160"),
+                  ("ндфл агента", "18210102010010000110"), ("особыми условиями", "18210102210010000110")]
+ENS_ORG = "Казначейство России\n (ФНС России)"
+ENS_PREFIX = "ЕНС: "          # причины для листа «ЕНС» начинаются так
+
+
+def _edt(s):
+    d, m, y = s.split(".")
+    return (int(y), int(m), int(d))
+
+
+def parse_spravka(path):
+    """Справка КНД 1120502 -> dict(inn, fio, period, over [(дата, сумма, КБК)], writeoffs [(дата, сумма, КБК, срок)], контрольные суммы)."""
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        # электронная подпись (шрифт Tahoma) налезает на последнюю строку страницы и портит её — выкидываем знаки штампа
+        txt = "\n".join((pg.filter(lambda o: o.get("object_type") != "char" or "Tahoma" not in str(o.get("fontname", ""))).extract_text() or "")
+                        for pg in pdf.pages)
+    if "1120502" not in txt or "Раздел II" not in txt:
+        raise ValueError("это не справка о принадлежности сумм ЕНП (КНД 1120502)")
+    i2 = txt.find("Раздел II")
+    sec1, sec2 = txt[:i2], txt[i2:]
+    inn = re.search(r"ИНН\s+(\d{10,12})", txt).group(1)
+    fio = re.search(r"\n([А-ЯЁ][а-яё\-]+ [А-ЯЁ][а-яё]+(?: [А-ЯЁ][а-яё]+)?), ИНН", txt)
+    per = re.search(r"за период с (\d\d\.\d\d\.\d{4}) по (\d\d\.\d\d\.\d{4})", txt)
+    over = []
+    if "3. Учет переплаты" in sec1:
+        for m in ENS_KBK_RE.finditer(sec1.split("3. Учет переплаты")[-1]):
+            over.append((m.group(1), Decimal(m.group(2)), m.group(3)))
+    wr = []
+    for m in ENS_KBK_RE.finditer(sec2):
+        d, a, k, _, srok = m.groups()
+        wr.append((d, Decimal(a), k, srok or d))
+    def hdr(name):
+        mm = re.search(name + r"\s+([\d\s]+\.\d\d)", txt)
+        return Decimal(mm.group(1).replace(" ", "")) if mm else None
+    mo = re.search(r"Итого по суммам, учтённым с\s*обязательств\s*x+\s+([\d.]+)", sec1)
+    return dict(inn=inn, fio=fio.group(1) if fio else "", period=(per.group(1), per.group(2)) if per else None,
+                over=over, wr=wr, head_writeoff=hdr("Списания"), head_over=Decimal(mo.group(1)) if mo else None,
+                number=(re.search(r"№ (\d\d\d-\d+) от (\d\d\.\d\d\.\d{4})", txt) or [None, None])[0] if False else None)
+
+
+def ens_build_rows(over, wr):
+    """Что вносить в КУДиР из справки. Возвращает (rows, skipped_other, notes).
+    rows: [(дата, КБК, срок, [плюсы], [минусы])]; строка = одно списание на (дату, КБК, срок уплаты).
+    Переплата «из ОКНО» уменьшает расход: в строке с той же датой и КБК, иначе — в ближайших более ранних (пока не погасится),
+    иначе в более поздних. Одинаковые плюс и минус гасят друг друга. Переплата, которую вернули на р/с, не вычитается
+    (возврат придёт из выписки банка). Строка, ушедшая в ноль, не пишется."""
+    notes, other = [], []
+    over = list(over)
+    refunds = [w for w in wr if w[2] == ENS_REFUND_KBK]
+    for d, a, k, s in refunds:
+        pair = next((x for x in sorted(over, key=lambda x: _edt(x[0]), reverse=True) if x[1] == a and _edt(x[0]) <= _edt(d)), None)
+        if pair:
+            over.remove(pair)
+            notes.append(f"возврат на р/с {a:,.2f} ₽ от {d} гасит переплату от {pair[0]} — из ЕНС-строк не вычитаю, возврат вносится из выписки банка")
+        else:
+            notes.append(f"возврат на р/с {a:,.2f} ₽ от {d}: пары среди переплат не нашла — проверь вручную")
+        other.append(((d, a, k, s), ENS_PREFIX + "возврат денежных средств с ЕНС на расчётный счёт — вносится из выписки банка (как возврат)"))
+    groups = {}
+    for d, a, k, s in wr:
+        if k == ENS_REFUND_KBK:
+            continue
+        if k in ENS_BUSINESS:
+            groups.setdefault((d, k, s), []).append(a)
+        elif k.startswith("1821606") or k.startswith("1821060"):
+            other.append(((d, a, k, s), ENS_PREFIX + "налог физического лица (земля, имущество, транспорт) — в КУДиР ИП не вносится"))
+        elif k.startswith("18211617"):
+            other.append(((d, a, k, s), ENS_PREFIX + "пени — в КУДиР не вносятся (бухгалтеру: подтвердить)"))
+        else:
+            other.append(((d, a, k, s), ENS_PREFIX + "другой КБК — в КУДиР не вносится, проверь"))
+    minus = {g: [] for g in groups}
+    left = {g: sum(v) for g, v in groups.items()}
+    for d, a, k in sorted(over, key=lambda x: _edt(x[0])):
+        if k not in ENS_BUSINESS:
+            continue
+        rest = a
+        same = [g for g in groups if g[1] == k and g[0] == d]
+        earlier = sorted((g for g in groups if g[1] == k and _edt(g[0]) < _edt(d)), key=lambda g: _edt(g[0]), reverse=True)
+        later = sorted((g for g in groups if g[1] == k and _edt(g[0]) > _edt(d)), key=lambda g: _edt(g[0]))
+        for g in same + earlier + later:
+            if rest <= 0:
+                break
+            take = min(rest, left[g])
+            if take > 0:
+                minus[g].append(take)
+                left[g] -= take
+                rest -= take
+        if rest > 0:
+            notes.append(f"переплата {a:,.2f} ₽ от {d} (КБК …{k[-8:-5]}) не уместилась в расходы — {rest:,.2f} ₽ не вычтено, проверь")
+    rows = []
+    for g, plus in groups.items():
+        p, m = plus[:], minus[g][:]
+        for x in list(m):
+            if x in p:
+                p.remove(x)
+                m.remove(x)
+        if sum(p) - sum(m) == 0:
+            continue
+        rows.append((g[0], g[1], g[2], p, m))
+    rows.sort(key=lambda r: (_edt(r[0]), ENS_BUSINESS[r[1]][0], _edt(r[2])))
+    return rows, other, notes
+
+
+def _dstr(x):
+    s = format(Decimal(x).normalize(), "f")
+    return s
+
+
+def ens_amount(p, m):
+    """Число или формула как у бухгалтеров: =7741.8-0.4 ; =0.2+2145+0.58."""
+    if not m and len(p) == 1:
+        return float(p[0])
+    f = "=" + "+".join(_dstr(x) for x in p) if p else "=0"
+    if m:
+        f += "-" + _dstr(sum(m, Decimal(0)))
+    return f
+
+
+def _formula_value(v):
+    """Значение ячейки-суммы: число или формула вида =a+b-c (только числа и + -)."""
+    if isinstance(v, (int, float)):
+        return Decimal(str(v))
+    if isinstance(v, str) and re.fullmatch(r"=?\s*[\d.,+\-\s]+", v):
+        try:
+            return sum((Decimal(t.replace(",", ".")) for t in re.findall(r"[+\-]?\s*\d+(?:[.,]\d+)?", v.replace(" ", ""))), Decimal(0))
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def kudir_ens_rows(path):
+    """Строки «Казначейство» уже внесённые в КУДиР: {(дата, КБК-тип, срок): [суммы]}."""
+    out = defaultdict(list)
+    wbf = openpyxl.load_workbook(path)                     # с формулами: суммы вида =7741.8-0.4
+    wbv = openpyxl.load_workbook(path, data_only=True)
+    for ws in _half_sheets(wbf).values():
+        wsv = wbv[ws.title]
+        head_row, cols = kudir_columns(ws)
+        if not cols or not cols.get("bez"):
+            continue
+        for r in range(head_row + 2, ws.max_row + 1):
+            e, f, d = ws.cell(r, 5).value, ws.cell(r, 6).value, ws.cell(r, 4).value
+            if not (isinstance(e, str) and isinstance(f, str) and "казначейство" in f.lower() and isinstance(d, datetime.datetime)):
+                continue
+            el = e.lower()
+            kbk = next((k for w, k in ENS_TYPE_WORDS if w in el), None)
+            if not kbk:
+                continue
+            srok = ws.cell(r, 10).value
+            srok = srok.strftime("%d.%m.%Y") if isinstance(srok, datetime.datetime) else None
+            val = wsv.cell(r, cols["bez"]).value
+            val = Decimal(str(round(val, 2))) if isinstance(val, (int, float)) else _formula_value(ws.cell(r, cols["bez"]).value)
+            out[(d.strftime("%d.%m.%Y"), kbk)].append((srok, val))
+    return out
+
+
+def kudir_inn(path):
+    """ИНН владельца КУДиР с титульного листа (цифры по одной в ячейке)."""
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True)
+    except Exception:  # noqa: BLE001
+        return None
+    for ws in wb.worksheets:
+        if ws.title.lower().startswith("титул"):
+            for row in ws.iter_rows(min_row=8, max_row=24):
+                digits = [str(c.value) for c in row if isinstance(c.value, (int, float)) and not isinstance(c.value, bool) and 0 <= c.value <= 9 and float(c.value).is_integer()]
+                if len(digits) in (10, 12):
+                    return "".join(str(int(float(x))) for x in digits)
+    return None
+
+
+def ens_items(spr_paths, kudir_path, farmer_names=()):
+    """Из справок(и) -> (items, skipped, report_lines). items — строки в формате общей записи (op, row, flags)."""
+    items, skipped, rep = [], [], []
+    have = kudir_ens_rows(kudir_path) if kudir_path else {}
+    own_inn = kudir_inn(kudir_path) if kudir_path else None
+    seen = set()
+    for path in spr_paths:
+        name = Path(path).name
+        sp = parse_spravka(path)
+        if own_inn and sp["inn"] != own_inn:
+            raise SystemExit(f"Справка «{name}» выдана на ИНН {sp['inn']} ({sp['fio']}), а КУДиР — на ИНН {own_inn}. Это справка другого человека — не вношу.")
+        sw = sum((w[1] for w in sp["wr"]), Decimal(0))
+        so = sum((o[1] for o in sp["over"]), Decimal(0))
+        ok_w = sp["head_writeoff"] is None or sw == sp["head_writeoff"]
+        ok_o = sp["head_over"] is None or so == sp["head_over"]
+        rep.append(f"Справка «{name}»: {sp['fio']}, ИНН {sp['inn']}, период {sp['period'][0]}–{sp['period'][1]}" if sp["period"] else f"Справка «{name}»")
+        rep.append(f"  списаний {len(sp['wr'])} на {sw:,.2f} " + ("✓ сошлось с итогом справки" if ok_w else f"⚠ НЕ СОШЛОСЬ с итогом справки ({sp['head_writeoff']:,.2f}) — часть строк могла не прочитаться!")
+                   + f"; переплат {len(sp['over'])} на {so:,.2f} " + ("✓" if ok_o else f"⚠ НЕ СОШЛОСЬ с итогом справки ({sp['head_over']:,.2f})"))
+        rows, other, notes = ens_build_rows(sp["over"], sp["wr"])
+        rep += ["  • " + n for n in notes]
+        for (d, a, k, s), reason in other:
+            op = dict(date=d, docno="справка", cp_inn="", cp_name="Казначейство России (ФНС России)", bank=None, bank_text="ЕНС",
+                      purpose=f"Справка ЕНП: КБК {k}, срок уплаты {s}", debit=a, credit=None, src=name, ens=True)
+            skipped.append((op, reason))
+        new = dup = diff = 0
+        for d, k, s, p, m in rows:
+            key = (d, k, s)
+            if key in seen:
+                continue
+            seen.add(key)
+            tot = sum(p, Decimal(0)) - sum(m, Decimal(0))
+            op = dict(date=d, docno="справка", cp_inn="", cp_name="Казначейство России (ФНС России)", bank=None, bank_text="ЕНС",
+                      purpose=f"Справка ЕНП ({name}): списание {d}, срок уплаты {s}, КБК {k}: " + ("+".join(_dstr(x) for x in p) + (f" − {_dstr(sum(m, Decimal(0)))} (переплата)" if m else "")),
+                      debit=tot, credit=None, src=name, ens=True)
+            mine = [x for x in have.get((d, k), []) if x[0] == s]
+            if mine:
+                if any(v == tot for _, v in mine):
+                    dup += 1
+                    skipped.append((op, ENS_PREFIX + "уже есть в КУДиР (дата, срок и сумма совпали) — второй раз не вношу"))
+                else:
+                    diff += 1
+                    skipped.append((op, ENS_PREFIX + f"в КУДиР на эту дату и срок уже есть строка на другую сумму ({', '.join(f'{v:,.2f}' for _, v in mine if v is not None)} вместо {tot:,.2f}) — не дублирую, проверь"))
+                continue
+            row = dict(B=None, C=None, D=datetime.datetime.strptime(d, "%d.%m.%Y"), E=ENS_BUSINESS[k][1], F=ENS_ORG, G="-",
+                       H=ENS_BUSINESS[k][2].format(year=_edt(s)[0]), I="-", J=datetime.datetime.strptime(s, "%d.%m.%Y"),
+                       K=None, L=None, N=ens_amount(p, m), P=None, Q=None)
+            flags = []
+            if tot < 0:
+                flags.append(ROW_RED + ": итог строки отрицательный (переплат больше, чем списаний) — разберись вручную")
+            elif m:
+                flags.append("ЕНС: из справки вычтена переплата " + f"{sum(m, Decimal(0)):,.2f}".replace(",", " ") + " ₽ (учтена с обязательства из ОКНО)")
+            op["_tot"] = tot
+            items.append((op, row, flags))
+            new += 1
+        rep.append(f"  новых строк в КУДиР: {new}; уже были: {dup}; есть, но на другую сумму: {diff}; не вносится (физлица, пени, возвраты): {len(other)}")
+    return items, skipped, rep
+
+
+
+# ───────────────────────── Лист «Разбивка»: годовая сводка по КУДиР ─────────────────────────
+# Бухгалтер ведёт её руками: по каждой категории (налоги, ГСМ, запчасти, семена…) — сумма строк КУДиР за 1 полугодие (колонка D)
+# и 2 полугодие (колонка E); справа — доходы по культурам (J, K); внизу — таблица платежей в ЕНС. Программа дописывает туда новые строки:
+# к числу, которое уже стоит у бухгалтера, прибавляется сумма новых строк этой категории (если ячейка пустая — ставится сумма всех строк
+# категории за полугодие). Изменённые ячейки жёлтые, с комментарием: что было и что добавлено.
+def razb_cat(e, h=""):
+    """Категория строки КУДиР для сводки: ('exp', ключ) для расходов, ('inc', вид, подпись) для доходов."""
+    e = re.sub(r"\s+", " ", str(e or "")).lower()
+    h = re.sub(r"\s+", " ", str(h or "")).lower()
+    if "доход" in e[:20]:
+        if "наличн" in e:
+            return ("inc", "внесено", "")
+        m = re.search(r"\(([^)]*)\)", e)
+        x = m.group(1) if m else ""
+        if "с/х услуг" in e:
+            return ("inc", "услуги", x)
+        if "с/х продукц" in e:
+            return ("inc", "продукция", x)
+        if "субсиди" in e or "грант" in e:
+            return ("inc", "субсидия", x)
+        if "прочее" in e:
+            return ("inc", "прочие", x)
+        return ("inc", "?", e[:40])
+    for word, key in (("ндфл", "ндфл"), ("оплату труда", "зарплата"), ("зар.плата", "зарплата"), ("на осс от нс", "осфр"),
+                      ("распределяемые по видам", "фнс"), ("совокупном фиксированном", "ип_взносы"), ("бух", "бух"),
+                      ("процент", "проценты"), ("банковское обслуживание", "комиссии"), ("лизинг", "лизинг"),
+                      ("основных средств", "ос"), ("ремонт", "ремонт"), ("апробац", "апробация"), ("отбор проб", "апробация")):
+        if word in e:
+            return ("exp", key)
+    if "гсм" in e or "дизельн" in e:
+        return ("exp", "масло" if re.search(r"масл|смазк|тосол|антифриз", e + " " + h) else "дт")
+    for word, key in (("запчаст", "запчасти"), ("семен", "семена"), ("удобрен", "удобрения")):
+        if word in e:
+            return ("exp", key)
+    if re.search(r"оплата за пав|оплата пав", e):
+        return ("exp", "пав")
+    for word, key in (("сзр", "сзр"), ("электроэнерг", "электро"), ("стройматериал", "строй"), ("корм", "корма"),
+                      ("вет.услуг", "вет_услуги"), ("вет.препарат", "вет_препараты"), ("крс", "крс"), ("транспортных услуг", "транспорт"),
+                      ("услуг сторонних организаций", "сторонние"), ("услуг связи", "связь")):
+        if word in e:
+            return ("exp", key)
+    if "аренд" in e:
+        return ("exp", "аренда_земли" if "земл" in e else "аренда_имущества")
+    if "материальный расход: прочее" in e:
+        return ("exp", "прочие_тмц")
+    return ("exp", "?")
+
+
+RAZB_LABELS = [("подоходн", "ндфл"), ("зарплат", "зарплата"), ("осфр", "осфр"), ("(фнс)", "фнс"), ("за ип", "ип_взносы"),
+               ("бухгалтерск", "бух"), ("ремонт", "ремонт"), ("запчасти", "запчасти"), ("масло", "масло"),
+               ("вет. услуг", "вет_услуги"), ("вет. препарат", "вет_препараты"), ("сено", "корма"), ("корм", "корма"),
+               ("семена", "семена"), ("удобрен", "удобрения"), ("защиты растений", "сзр"), ("электроэнерг", "электро"),
+               ("стройматериал", "строй"), ("апробац", "апробация"), ("прочие тмц", "прочие_тмц"), ("транспортные", "транспорт"),
+               ("услуги связи", "связь"), ("сторонних", "сторонние"), ("% по кредиту", "проценты"), ("кредитной организации", "комиссии"),
+               ("крс", "крс"), ("оплата лизинга", "лизинг"), ("аренда земли", "аренда_земли"), ("аренда имущества", "аренда_имущества")]
+
+
+def _razb_key(b, c):
+    t = " ".join(str(c or "").lower().split())
+    if not t:
+        return "строй" if "стройматериал" in " ".join(str(b or "").lower().split()) else None
+    if t == "пав":
+        return "пав"
+    if t.startswith("дт"):
+        return "дт"
+    for w, k in RAZB_LABELS:
+        if w in t:
+            return k
+    return None
+
+
+def _stems(text):
+    skip = ("оплата", "услуги", "услуг", "продукция", "продукции", "доход")
+    return {w[:5] for w in re.findall(r"[а-яёa-z]{4,}", str(text or "").lower().replace("ё", "е")) if w not in skip}
+
+
+def _razb_cat_col(e, h, in_income_col):
+    """Категория с поправкой на колонку, в которой стоит сумма (текст «Признан доход» у возвратов бывает при сумме в расходах и наоборот)."""
+    cat = razb_cat(e, h)
+    if in_income_col and cat[0] == "exp":
+        return ("inc", "?", str(e)[:40])
+    if not in_income_col and cat[0] == "inc":
+        return ("exp", "?")
+    return cat
+
+
+def _refund_no(text):
+    m = REF_RE.search(text or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:№|n)\s*(\d+)", text or "", re.I)
+    return m.group(1) if m else None
+
+
+def _resolve_refunds(rows):
+    """Возврат вносится в сводку со своим знаком (минус) в ту же категорию, что и исходный платёж: категорию берём по номеру платежа из назначения."""
+    by_no = defaultdict(list)
+    for o in rows:
+        if o["cat"][1] != "?" and o.get("no"):
+            by_no[o["no"]].append(o)
+    for o in rows:
+        if o["cat"][1] == "?" and "возврат" in o.get("text", "").lower():
+            no = _refund_no(o["text"])
+            hit = next((x for x in by_no.get(no, []) if x["income"] == o["income"] and x["year"] == o["year"]), None) if no else None
+            if hit:
+                o["cat"] = hit["cat"]
+
+
+def razb_rows_of(path):
+    """Строки КУДиР (оба полугодия): полугодие, категория, сумма. Суммы — из кэша Excel."""
+    wb = openpyxl.load_workbook(path, data_only=True)
+    out = []
+    for ws in _half_sheets(wb).values():
+        half = 1 if ws.title.lower().startswith("1") else 2
+        head_row, cols = kudir_columns(ws)
+        if not cols:
+            continue
+        for r in range(head_row + 2, ws.max_row + 1):
+            d, e = ws.cell(r, 4).value, ws.cell(r, 5).value
+            if not isinstance(d, datetime.datetime) or not e:
+                continue
+            inc = sum((ws.cell(r, c).value for c in (cols["income"], cols["subsidy"]) if c and isinstance(ws.cell(r, c).value, (int, float))), 0)
+            exp = sum((ws.cell(r, c).value for c in (cols["bez"], cols["cash"]) if c and isinstance(ws.cell(r, c).value, (int, float))), 0)
+            out.append(dict(half=half, cat=_razb_cat_col(e, ws.cell(r, 8).value, bool(inc)), amt=Decimal(str(round(inc or exp, 2))),
+                            no=str(ws.cell(r, 3).value or "").strip(), text=str(e), year=d.year, income=bool(inc)))
+    _resolve_refunds(out)
+    return out
+
+
+def update_razbivka(wb, base_path, items, skipped):
+    """Дописывает новые строки в лист «Разбивка». Возвращает список сообщений (что внесено, что не получилось)."""
+    name = next((n for n in wb.sheetnames if "разбив" in n.lower()), None)
+    if not name:
+        return []
+    ws = wb[name]
+    if str(ws["B2"].value or "").strip().upper() != "РАСХОДЫ" or "полугод" not in str(ws["D2"].value or "").lower():
+        return ["Лист «Разбивка» устроен иначе, чем в КУДиР ЕСХН (например, у УСН) — его не трогаю."]
+    notes = []
+    try:
+        old = razb_rows_of(base_path)
+    except Exception as e:  # noqa: BLE001
+        return [f"Лист «Разбивка» не обновлён: не смогла прочитать суммы КУДиР ({e})"]
+    yellow = PatternFill("solid", fgColor=YELLOW)
+
+    # ---------- где что лежит ----------
+    exp_rows = defaultdict(list)
+    for r in range(3, min(ws.max_row, 46) + 1):
+        k = _razb_key(ws.cell(r, 2).value, ws.cell(r, 3).value)
+        if k:
+            exp_rows[k].append(r)
+    inc, grp = [], ""                                    # (строка, группа, подпись)
+    for r in range(3, min(ws.max_row, 40) + 1):
+        t = ws.cell(r, 9).value
+        tt = " ".join(str(t).split()) if isinstance(t, str) and t.strip() else ""
+        if re.match(r"\d\)|\d\.\d\)", tt) or tt in ("ИТОГО", "Доходы"):
+            grp = tt
+            continue
+        if grp:
+            inc.append((r, grp, tt))
+
+    def inc_target(cat):
+        """Строка листа для дохода: по подписи (совпадение корней слов); если такой строки нет — первая пустая в нужной группе."""
+        kind, label = cat[1], cat[2] if len(cat) > 2 else ""
+        if kind == "внесено":
+            cand = [x for x in inc if "внесено" in x[1].lower()]
+        elif kind == "прочие":
+            cand = [x for x in inc if x[1].startswith("3)")]
+        elif kind == "услуги":
+            cand = [x for x in inc if "услуг" in x[1].lower() or x[1].startswith("1")]
+        elif kind == "продукция":
+            cand = [x for x in inc if x[1].startswith("1)")] or [x for x in inc if x[1].startswith("1")]
+        elif kind == "субсидия":
+            cand = [x for x in inc if x[1].startswith("5)" if "грант" in label else "4)")]
+        else:
+            return None
+        if kind == "внесено":
+            named = [x for x in cand if x[2]]
+            return (named[0] if named else (cand[0] if cand else None)), None
+        cand = [x for x in cand if not str(ws.cell(x[0], 10).value or "").startswith("=")]      # строки-итоги (с формулой) не трогаем
+        st = _stems(label)
+        best = max(((len(st & _stems(x[2])), x) for x in cand if x[2]), key=lambda t: t[0], default=(0, None))
+        if best[0] > 0:
+            return best[1], None
+        blank = next((x for x in cand if not x[2]), None)
+        return (blank, label or "субсидия") if blank else (None, None)
+
+    # ---------- что добавили новыми строками ----------
+    add = defaultdict(lambda: Decimal(0))
+    for op, row, flags in items:
+        cat = _razb_cat_col(row.get("E"), row.get("H"), row.get("K") not in (None, "", 0))
+        half = 1 if int(op["date"][3:5]) <= 6 else 2
+        v = row.get("K") if row.get("K") not in (None, "") else row.get("N")
+        v = Decimal(str(v)) if isinstance(v, (int, float)) else (_formula_value(v) if isinstance(v, str) else None)
+        if v is None:
+            v = op.get("_tot") or Decimal(0)
+        yr = row["J"].year if cat[1] == "ип_взносы" and isinstance(row.get("J"), datetime.datetime) else None
+        if cat[1] == "?" and "возврат" in (str(row.get("E")) + " " + str(op.get("purpose"))).lower():
+            fake = dict(cat=cat, no="", text=str(row.get("E")) + " " + str(op.get("purpose")), year=int(op["date"][6:]), income=row.get("K") not in (None, "", 0))
+            _resolve_refunds(old + [fake])
+            cat = fake["cat"]
+        if cat[1] == "?":
+            notes.append(f"в «Разбивку» не вошла строка от {op['date']} «{str(row.get('E'))[:60]}» на {v:,.2f} — категория неизвестна, внеси вручную")
+            continue
+        add[(cat, half, yr)] += v
+    if add:
+        old_sum = defaultdict(lambda: Decimal(0))
+        for o in old:
+            old_sum[(o["cat"], o["half"])] += o["amt"]
+
+        def put(cell, delta, full_old, what):
+            ex = cell.value
+            if isinstance(ex, str) and ex.startswith("="):
+                notes.append(f"«Разбивка», {what}: в ячейке {cell.coordinate} формула — не трогаю, добавь вручную {delta:,.2f}")
+                return
+            if ex in (None, "", 0):
+                new = full_old + delta
+                txt = f"Заполнено программой по КУДиР: сумма всех строк категории за полугодие (ячейка была пустая)."
+            else:
+                new = Decimal(str(ex)) + delta
+                txt = f"Было {Decimal(str(ex)):,.2f}, программа добавила {delta:,.2f} (новые строки КУДиР)."
+                if abs(Decimal(str(ex)) - full_old) > 1:
+                    txt += f" До добавления по КУДиР в этой категории было {full_old:,.2f}: у бухгалтера другое число — проверь."
+            if new == 0:
+                return
+            cell.value = float(new)
+            cell.fill = yellow
+            cm = openpyxl.comments.Comment(txt, "Выписки → КУДиР")
+            cm.width, cm.height = 300, 100
+            cell.comment = cm
+            if delta != 0:
+                notes.append(f"«Разбивка», {what}: {cell.coordinate} = {new:,.2f} ({'+' if delta >= 0 else ''}{delta:,.2f})")
+            else:
+                filled_whole.append(cell.coordinate)
+
+        # --- если за это полугодие в сводке ещё пусто — заполняем всю колонку целиком, а не только затронутые категории ---
+        def col_empty(rows, col):
+            return not any(isinstance(ws.cell(r, col).value, (int, float)) and ws.cell(r, col).value for r in rows)
+        exp_all = [r for rs in exp_rows.values() for r in rs]
+        inc_all = [x[0] for x in inc]
+        for h in sorted({k[1] for k in add}):
+            fill_exp, fill_inc = col_empty(exp_all, 4 if h == 1 else 5), col_empty(inc_all, 10 if h == 1 else 11)
+            for (cat, half), tot_old in list(old_sum.items()):
+                if half != h or cat[1] == "?" or tot_old == 0:
+                    continue
+                if (cat[0] == "exp" and fill_exp) or (cat[0] == "inc" and fill_inc):
+                    add[(cat, half, None)] += Decimal(0)
+            if fill_exp or fill_inc:
+                notes.append(f"«Разбивка»: за {h} полугодие там было пусто — заполнила по всем строкам КУДиР за это полугодие")
+                odd = [o for o in old if o["half"] == h and o["cat"][1] == "?" and ((o["cat"][0] == "exp" and fill_exp) or (o["cat"][0] == "inc" and fill_inc))]
+                if odd:
+                    notes.append(f"«Разбивка»: за {h} полугодие {len(odd)} строк(и) КУДиР на {sum((o['amt'] for o in odd), Decimal(0)):,.2f} ₽ не отнесла ни к одной категории "
+                                 "(возвраты, необычные назначения) — в сводку они не вошли, проверь")
+        unplaced = defaultdict(lambda: Decimal(0))
+        filled_whole = []
+        done_inc = defaultdict(lambda: Decimal(0))        # (строка, полугодие) -> прибавка
+        inc_meta = {}
+        for (cat, half, yr), delta in sorted(add.items(), key=lambda x: str(x[0])):
+            if cat[0] == "exp":
+                rows = exp_rows.get(cat[1])
+                if not rows and cat[1] == "ос":
+                    if delta:
+                        notes.append(f"«Разбивка»: покупка техники/оборудования на {delta:,.2f} ({half} полугодие) — блок «ТЕХНИКА и ОБОРУДОВАНИЕ» заполняется вручную (нужен НДС и УПД)")
+                    continue
+                if not rows:
+                    unplaced[(cat[1], half)] += delta + old_sum[(cat, half)] if delta == 0 else delta
+                    continue
+                r = rows[0]
+                if cat[1] == "ип_взносы" and len(rows) > 1 and yr:
+                    r = next((x for x in rows if str(yr) in str(ws.cell(x, 3).value)), rows[0])
+                put(ws.cell(r, 4 if half == 1 else 5), delta, old_sum[(cat, half)], str(ws.cell(r, 3).value or ws.cell(r, 2).value).strip())
+            else:
+                tgt, newlabel = inc_target(cat) if cat[1] != "?" else (None, None)
+                if not tgt:
+                    unplaced[("доход: " + cat[1] + " " + (cat[2] if len(cat) > 2 else ""), half)] += delta + old_sum[(cat, half)] if delta == 0 else delta
+                    continue
+                done_inc[(tgt[0], half)] += delta
+                inc_meta[tgt[0]] = (cat, newlabel)
+        if filled_whole:
+            notes.append(f"«Разбивка»: заполнено целиком по КУДиР ячеек: {len(filled_whole)} ({', '.join(sorted(filled_whole))})")
+        for (what, half), v in sorted(unplaced.items()):
+            if v:
+                notes.append(f"«Разбивка»: нет подходящей строки для «{what.strip()}» ({half} полугодие) на {v:,.2f} — внеси вручную")
+        for (r, half), delta in done_inc.items():
+            cat, newlabel = inc_meta[r]
+            if newlabel:
+                ws.cell(r, 9).value = newlabel
+                ws.cell(r, 9).fill = yellow
+            full_old = sum((o["amt"] for o in old if o["half"] == half and o["cat"][0] == "inc" and o["cat"][1] == cat[1]
+                            and (cat[1] == "внесено" or (inc_target(o["cat"])[0] or (None,))[0] == r)), Decimal(0))
+            put(ws.cell(r, 10 if half == 1 else 11), delta, full_old, "доход «" + str(ws.cell(r, 9).value) + "»")
+
+    # ---------- таблица платежей в ЕНС (внизу листа) ----------
+    notes += razb_enp(ws, skipped)
+    return notes
+
+
+def razb_enp(ws, skipped):
+    """Новые пополнения ЕНС из выписок — в таблицу «ЕНП»: банк, «Платежное поручение», №, дата, сумма."""
+    head = next((r for r in range(30, ws.max_row + 1) if str(ws.cell(r, 2).value or "").strip() == "ЕНП" and str(ws.cell(r, 1).value or "").strip() == "Банк"), None)
+    if not head:
+        return []
+    end = next((r for r in range(head + 1, ws.max_row + 1) if str(ws.cell(r, 2).value or "").strip().upper() == "ПРОЧЕЕ"), head + 14)
+    have, free = set(), []
+    for r in range(head + 1, end - 1):
+        d, e = ws.cell(r, 4).value, ws.cell(r, 5).value
+        if isinstance(d, datetime.datetime) and isinstance(e, (int, float)):
+            have.add((str(ws.cell(r, 3).value).strip(), d.strftime("%d.%m.%Y")))
+        elif e in (None, "") and d in (None, ""):
+            free.append(r)
+    new = sorted(((op, why) for op, why in skipped if why == ENS_REASON and op.get("bank") and op.get("debit")),
+                 key=lambda x: (x[0]["date"][6:], x[0]["date"][3:5], x[0]["date"][:2]))
+    notes, yellow = [], PatternFill("solid", fgColor=YELLOW)
+    for op, _ in new:
+        key = (str(op["docno"]).strip(), op["date"])
+        if key in have:
+            continue
+        if not free:
+            notes.append(f"«Разбивка», таблица ЕНП: не хватило строк — внеси вручную платёж № {op['docno']} от {op['date']} на {op['debit']:,.2f}")
+            continue
+        r = free.pop(0)
+        have.add(key)
+        ws.cell(r, 1).value = BANK_CODE.get(op["bank"], "")
+        ws.cell(r, 2).value = "Платежное поручение"
+        ws.cell(r, 3).value = int(op["docno"]) if str(op["docno"]).isdigit() else op["docno"]
+        ws.cell(r, 4).value = datetime.datetime.strptime(op["date"], "%d.%m.%Y")
+        ws.cell(r, 4).number_format = ws.cell(head + 1, 4).number_format
+        ws.cell(r, 5).value = float(op["debit"])
+        for c in range(1, 6):
+            ws.cell(r, c).fill = yellow
+        notes.append(f"«Разбивка», таблица ЕНП: добавлен платёж № {op['docno']} от {op['date']} на {op['debit']:,.2f}")
+    return notes
+
+
 # ───────────────────────── 6. Запуск ─────────────────────────
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):       # старая консоль Windows (cp866/cp1251) не знает значков ✓ ⚠ — не падаем, а заменяем
@@ -1579,6 +2244,8 @@ def main(argv=None):
     ap.add_argument("--history", metavar="КУДиР.xlsx", help="КУДиР с прошлыми месяцами: нераспознанное заполняется по тому, как "
                     "контрагента записывали раньше (берутся только записи ДО даты выписки)")
     ap.add_argument("--existing", metavar="КУДиР.xlsx", help="платежи, которые уже есть в этом КУДиР (по № и сумме), в черновик не попадут")
+    ap.add_argument("--spravka", nargs="+", metavar="справка.pdf", help="справка налоговой о принадлежности сумм ЕНП (КНД 1120502): строки «зачтено с ЕНС» "
+                    "вносятся в КУДиР (нужен --kudir); выписка при этом не обязательна")
     ap.add_argument("--farmer", metavar="ИМЯ", help="имя фермера: для него ведутся отдельные поправки к общей базе контрагентов")
     ap.add_argument("--only-learn", action="store_true", help="только пополнить базу контрагентов из КУДиР (нужен --learn), черновик не делать")
     ap.add_argument("-o", "--out", help="куда сохранить результат")
@@ -1601,8 +2268,10 @@ def main(argv=None):
               "программа узнает её по названию и запишет так же, как в КУДиР (даже если ИНН ей ещё не знаком).")
         if not a.pdf:
             return 0
-    if not a.pdf:
-        ap.error("укажи выписку (или --learn-names КУДиР.xlsx)")
+    if not a.pdf and not a.spravka:
+        ap.error("укажи выписку или справку ЕНС (или --learn-names КУДиР.xlsx)")
+    if a.spravka and not (a.kudir or a.existing):
+        ap.error("для справки ЕНС нужен КУДиР фермера (--kudir): без него не понять, что уже внесено")
     stmts, all_ops, own_inns = [], [], set()
     for path in a.pdf:
         try:
@@ -1620,7 +2289,7 @@ def main(argv=None):
                  and o["cp_inn"] and o["cp_inn"] not in BANK_INNS}
     own_inns.discard("")
     common, fref = load_ref(a.farmer)
-    if a.learn:
+    if a.learn and (all_ops or a.only_learn):
         report = learn(all_ops, a.learn, common, fref, own_inns, a.farmer)
         save_ref(common, fref, a.farmer)
         print_learn_report(report, a.learn, a.farmer, common, verbose=a.only_learn)
@@ -1676,6 +2345,13 @@ def main(argv=None):
             if have.get((o["docno"], amt)):
                 skipped.append((o, "уже есть в КУДиР (по № и сумме) — второй раз не вношу"))
                 continue
+            same_no = have.get(("№", str(o["docno"]).strip())) if o["docno"] not in (None, "") else None
+            if same_no:       # ОБЯЗАТЕЛЬНОЕ ПРАВИЛО: операция с этим номером уже есть в КУДиР — второй раз не вносим
+                code = BANK_CODE[o["bank"]]
+                hit = [r for r in same_no if r["date"] == o["date"] or (o["debit"] and r["bank"] == code)]
+                if hit:
+                    skipped.append((o, f"уже есть в КУДиР операция с № {o['docno']} (от {hit[0]['date']}, {hit[0]['amt']:,.2f}) — второй раз не вношу"))
+                    continue
             parts = have.get((o["docno"], o["date"]))
             if parts:
                 tot = sum((r["amt"] for r in parts), Decimal(0))
@@ -1696,16 +2372,30 @@ def main(argv=None):
     for o, _, fl in items:
         if id(o) in partial:
             fl.append(partial[id(o)])
-    items.sort(key=lambda it: (datetime.datetime.strptime(it[0]["date"], "%d.%m.%Y"), it[0]["bank"], str(it[0]["docno"])))
+    items.sort(key=lambda it: (datetime.datetime.strptime(it[0]["date"], "%d.%m.%Y"), it[0].get("bank") or "", str(it[0]["docno"])))
+    try:
+        refund_have = kudir_rows(a.existing or a.kudir) if (a.existing or a.kudir) else {}
+    except Exception:  # noqa: BLE001
+        refund_have = {}
+    n_ref = check_refund_periods(items, all_ops, refund_have)
+    if n_ref:
+        print(f"⚠ Возвратов, которые надо проверить по периоду (строка красная): {n_ref}")
     if a.farmer:
         n_rules = apply_rules(items, load_rules(a.farmer))
         if n_rules:
             print(f"Правки бухгалтера: применено {n_rules}")
-    if a.history:
+    if a.history and all_ops:
         start = min(datetime.datetime.strptime(o["date"], "%d.%m.%Y") for o in all_ops)
         filled, noted = apply_history(items, [h for h in history_rows(a.history) if h["date"] < start])
         print(f"История: заполнено по прошлым записям {filled}, заметок «раньше писали иначе» {noted}")
     diffs, infos = check(items, a.check) if a.check else ({}, {})
+    if a.spravka:
+        ens_i, ens_sk, ens_rep = ens_items(a.spravka, a.existing or a.kudir)
+        for line in ens_rep:
+            print(line)
+        items += ens_i
+        skipped += ens_sk
+        items.sort(key=lambda it: (datetime.datetime.strptime(it[0]["date"], "%d.%m.%Y"), it[0].get("bank") or "", str(it[0]["docno"])))
     summaries = []
     for st in stmts:
         mine = {id(o) for o in st["ops"]}
@@ -1713,7 +2403,7 @@ def main(argv=None):
             label=f"{BANK_NAME[st['bank']]} — {Path(st['path']).stem}"[:90], stmt=st["tot"],
             draft=(sum((o["debit"] or z for o, _, _ in items if id(o) in mine), z), sum((o["credit"] or z for o, _, _ in items if id(o) in mine), z)),
             skipped=(sum((o["debit"] or z for o, _ in skipped if id(o) in mine), z), sum((o["credit"] or z for o, _ in skipped if id(o) in mine), z))))
-    out = a.out or str(Path(a.pdf[0]).with_suffix("")) + "_черновик_КУДиР.xlsx"
+    out = a.out or str(Path((a.pdf or a.spravka)[0]).with_suffix("")) + "_черновик_КУДиР.xlsx"
     write_draft(items, skipped, out, diffs, infos, base=a.template, summaries=summaries)
     marked = sum(1 for o, _, fl in items if fl or diffs.get(id(o)) or infos.get(id(o)))
     print(f"Сохранено: {out}  (новых строк: {len(items)}, из них подсвечено: {marked})")

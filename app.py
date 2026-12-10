@@ -85,6 +85,16 @@ def run_core(args):
     return code, buf.getvalue().strip()
 
 
+def is_spravka(path):
+    """Справка налоговой о принадлежности сумм ЕНП (КНД 1120502) — по тексту первой страницы."""
+    try:
+        import pdfplumber
+        with pdfplumber.open(str(path)) as pdf:
+            return "1120502" in (pdf.pages[0].extract_text() or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def open_path(path):
     if sys.platform.startswith("win"):
         os.startfile(str(path))                       # noqa: S606
@@ -146,9 +156,9 @@ pre{background:var(--log);color:var(--logink);border-radius:12px;padding:14px;fo
  <div id="newBox"><input type="text" id="newName" placeholder="Имя фермера, например: Жукабаев А.С." autocomplete="off"></div>
  <p class="hint" id="kudHint">Выберите фермера: новые строки допишутся в его КУДиР, всё прежнее останется на месте. Если фермера ещё нет — «Новый файл».</p></div>
 
-<div class="card"><h2><span class="num">2</span>Выписки банков</h2>
+<div class="card"><h2><span class="num">2</span>Выписки банков и справка ЕНС</h2>
  <label class="drop" id="drop"><input type="file" id="pick" multiple accept=".pdf,application/pdf,.xlsx">
-  <div><b>Выбрать файлы или перетащить сюда</b><br><span>Можно несколько сразу, из разных банков: строки соберутся вместе и отсортируются по дате</span></div></label>
+  <div><b>Выбрать файлы или перетащить сюда</b><br><span>Можно несколько сразу, из разных банков: строки соберутся вместе и отсортируются по дате.<br>Справку налоговой о принадлежности сумм ЕНП (КНД 1120502) тоже сюда — программа сама поймёт, что это справка, и внесёт строки «зачтено с ЕНС»</span></div></label>
  <div class="files" id="files"></div></div>
 
 <div class="btns">
@@ -411,6 +421,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {"ok": False, "log": "Выберите фермера в списке (или «Новый файл»)."}
         else:
             kud_path = None
+        sprav = [f for f in files if f.suffix.lower() == ".pdf" and is_spravka(f)] if req.get("mode") != "learn" else []
+        files = [f for f in files if f not in sprav]
+        if sprav and not (kud_path):
+            return {"ok": False, "log": "Справку ЕНС можно внести только в готовый КУДиР фермера: выберите его в списке (в новый файл справку не вношу — непонятно, что уже внесено)."}
         args = [str(f) for f in files] + ["--farmer", farmer]
         if req.get("mode") == "learn":
             if not kud_path:
@@ -424,6 +438,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             args += ["-o", str(out)]
             if kud_path:
                 args += ["--kudir", str(kud_path)]
+            if sprav:
+                args += ["--spravka"] + [str(f) for f in sprav]      # последним: забирает все файлы до конца
         jid = secrets.token_hex(6)
         JOBS[jid] = {"state": "running"}
 

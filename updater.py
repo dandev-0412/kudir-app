@@ -12,7 +12,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REPO = "dandev-0412/kudir-app"            # "владелец/репозиторий" на GitHub; пусто — проверка обновлений выключена
 CODE_FILES = ("app.py", "statement_to_kudir.py", "updater.py")     # что входит в обновление кода
 DATA_FILES = ("kudir_template.xlsx",)                                # пустой шаблон КУДиР — тоже обновляется
