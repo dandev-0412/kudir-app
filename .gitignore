@@ -1,0 +1,15 @@
+# данные клиентов и личные файлы в репозиторий попадать не должны
+farmers/
+rules/
+known_names.json
+КУДиР фермеров/
+Готовые черновики/
+журнал.txt
+tests/data/
+*.pdf
+*.xlsx
+!kudir_template.xlsx
+.venv/
+.venv_build/
+build/
+dist/
