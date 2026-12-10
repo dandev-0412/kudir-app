@@ -68,11 +68,20 @@ SBER_INN = "7707083893"
 # ИНН самих банков: они не бывают «своим» счётом владельца и не заносятся в справочник контрагентов
 BANK_INNS = {"7707083893", "7710140679", "7728168971", "7725114488", "9721194461"}   # Сбер, Т-Банк, Альфа, РСХБ, Точка
 def _data_dir():
-    """Папка с данными (справочник, поправки по фермерам, шаблон). Рядом со скриптом; у собранного приложения — в домашней папке."""
+    """Папка с данными (справочник, КУДиР фермеров, черновики, шаблон). Рядом со скриптом; у собранного приложения — видимая папка «КУДиР — данные» в домашней."""
     if os.environ.get("KUDIR_DATA"):
         d = Path(os.environ["KUDIR_DATA"])
     elif getattr(sys, "frozen", False):
-        d = Path.home() / "КУДиР_программа"
+        d = Path.home() / "КУДиР — данные"
+        old = Path.home() / "КУДиР_программа"            # прежнее место: данные переезжают сюда один раз (код обновлений там остаётся)
+        if not d.exists() and old.is_dir():
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+                for it in old.iterdir():
+                    if it.name != "code" and not it.name.startswith("."):
+                        shutil.move(str(it), str(d / it.name))
+            except OSError:
+                pass
     else:
         d = Path(__file__).resolve().parent
     d.mkdir(parents=True, exist_ok=True)

@@ -12,7 +12,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 REPO = "dandev-0412/kudir-app"            # "владелец/репозиторий" на GitHub; пусто — проверка обновлений выключена
 CODE_FILES = ("app.py", "statement_to_kudir.py", "updater.py")     # что входит в обновление кода
 DATA_FILES = ("kudir_template.xlsx",)                                # пустой шаблон КУДиР — тоже обновляется
@@ -27,6 +27,15 @@ def data_dir():
         d = Path(__file__).resolve().parent
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def user_dir():
+    """Папка с данными пользователя (та же, что выбирает ядро программы)."""
+    if os.environ.get("KUDIR_DATA"):
+        return Path(os.environ["KUDIR_DATA"])
+    if getattr(sys, "frozen", False):
+        return Path.home() / "КУДиР — данные"
+    return data_dir()
 
 
 def _ver(s):
@@ -95,6 +104,8 @@ def install(info):
         for f in DATA_FILES:                                  # пустой шаблон обновляем сразу (это не данные фермеров)
             if (dest / f).exists():
                 shutil.copy(dest / f, data_dir() / f)
+                if user_dir().is_dir():
+                    shutil.copy(dest / f, user_dir() / f)
         (base / "current.json").write_text(json.dumps({"version": info["version"]}), encoding="utf-8")
         for old in sorted((p for p in base.iterdir() if p.is_dir() and not p.name.startswith("_")), key=lambda p: _ver(p.name))[:-2]:
             shutil.rmtree(old, ignore_errors=True)            # храним две последние версии

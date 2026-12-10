@@ -177,7 +177,8 @@ pre{background:var(--log);color:var(--logink);border-radius:12px;padding:14px;fo
   <button class="sec" id="promote" title="Старый файл сохранится в папке _архив">Сделать основным КУДиР этого фермера</button></div>
  <pre id="log"></pre></div>
 
-<div class="foot"><span id="where"></span><span id="ver" style="color:var(--muted)"></span><a id="quit">Закрыть программу</a></div>
+<div class="foot"><span id="where"></span><span id="ver" style="color:var(--muted)"></span><span><a id="chk">Проверить обновления</a> · <a id="openData">Папка данных</a> · <a id="openLog">Журнал</a> · <a id="quit">Закрыть программу</a></span></div>
+<div id="chkMsg" class="hint" style="text-align:right"></div>
 </main>
 <script>
 const TOKEN="__TOKEN__"; const NEW="__new__"; const $=id=>document.getElementById(id);
@@ -234,6 +235,11 @@ window.addEventListener("focus",()=>loadLib());
 $("openDir").onclick=()=>api("/open",{method:"POST",body:JSON.stringify({what:"dir"})});
 $("promote").onclick=async()=>{ if(!confirm("Сделать этот файл основным КУДиР фермера? Прежний сохранится в папке «_архив».")) return;
   const j=await jpost("/promote",{kudir:lastFarmer.kudir,newName:lastFarmer.newName}); alert(j.ok?"Готово: файл в списке фермеров.":(j.error||"Не получилось")); if(j.ok) loadLib(j.name);};
+$("openData").onclick=()=>api("/open",{method:"POST",body:JSON.stringify({what:"data"})});
+$("openLog").onclick=()=>api("/open",{method:"POST",body:JSON.stringify({what:"log"})});
+$("chk").onclick=async()=>{$("chkMsg").textContent="Проверяю…";try{const j=await jpost("/update/check",{});
+  if(j.available){$("chkMsg").textContent="Есть новая версия "+j.version+" — кнопка «Обновить» вверху.";$("upd").style.display="block";$("updTitle").textContent="Вышла новая версия "+j.version+" (у вас "+j.current+")";$("updNotes").textContent=j.notes||"";window.scrollTo(0,0);}
+  else $("chkMsg").textContent="У вас последняя версия ("+j.current+").";}catch(e){$("chkMsg").textContent="Не удалось проверить: нет интернета?";}};
 $("quit").onclick=async()=>{await api("/quit",{method:"POST"});document.body.innerHTML="<main><h1>Программа закрыта</h1><p class='sub'>Эту вкладку можно закрыть.</p></main>"};
 $("where").textContent="Готовые файлы: __OUT__";
 async function updCheck(){try{const j=await (await api("/update/status")).json(); $("ver").textContent=" · версия "+j.current;
@@ -359,8 +365,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/open":
                 what = json.loads(self._read_body() or b"{}").get("what")
                 target = STATE.get("last_file")
-                open_path(LIB_DIR if what == "lib" else (target if what == "file" and target else OUT_DIR))
+                if what == "data":
+                    open_path(DATA)
+                elif what == "log":
+                    open_path(LOG_FILE if LOG_FILE.exists() else DATA)
+                else:
+                    open_path(LIB_DIR if what == "lib" else (target if what == "file" and target else OUT_DIR))
                 return self._send(200, {"ok": True})
+            if path == "/update/check":
+                UPD["checked"] = time.time()
+                UPD["info"] = updater.check()
+                i = UPD["info"]
+                return self._send(200, {"current": updater.VERSION, "available": bool(i), "version": (i or {}).get("version"), "notes": (i or {}).get("notes", "")})
             if path == "/update/install":
                 info = UPD["info"]
                 if not info:
