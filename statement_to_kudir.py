@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from collections import Counter, defaultdict
 from copy import copy
 from decimal import Decimal
@@ -67,24 +68,60 @@ NEEDED = "нужна ли операция"      # замечания с эти�
 SBER_INN = "7707083893"
 # ИНН самих банков: они не бывают «своим» счётом владельца и не заносятся в справочник контрагентов
 BANK_INNS = {"7707083893", "7710140679", "7728168971", "7725114488", "9721194461"}   # Сбер, Т-Банк, Альфа, РСХБ, Точка
-def _data_dir():
-    """Папка с данными (справочник, КУДиР фермеров, черновики, шаблон). Рядом со скриптом; у собранного приложения — видимая папка «КУДиР — данные» в домашней."""
+def _service_dir():
+    """Служебная папка (база контрагентов, правки, шаблон, память, журнал). Пользователь её не видит: у собранного приложения она в системной
+    папке данных программ. При запуске из исходников — рядом со скриптом."""
     if os.environ.get("KUDIR_DATA"):
-        d = Path(os.environ["KUDIR_DATA"])
-    elif getattr(sys, "frozen", False):
-        d = Path.home() / "КУДиР — данные"
-        old = Path.home() / "КУДиР_программа"            # прежнее место: данные переезжают сюда один раз (код обновлений там остаётся)
-        if not d.exists() and old.is_dir():
+        return Path(os.environ["KUDIR_DATA"])
+    if getattr(sys, "frozen", False):
+        if sys.platform.startswith("win"):
+            return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Knigovod"
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "Knigovod"
+        return Path.home() / ".local" / "share" / "Knigovod"
+    return Path(__file__).resolve().parent
+
+
+def _user_dir(service):
+    """Видимая пользователю папка «Книговод»: только КУДиР фермеров и готовые черновики."""
+    if os.environ.get("KUDIR_DATA") or not getattr(sys, "frozen", False):
+        return service
+    return Path.home() / "Книговод"
+
+
+USER_ITEMS = ("КУДиР фермеров", "Готовые черновики")
+
+
+def _migrate(service, user):
+    """Один раз перекладывает данные из прежних папок («КУДиР — данные», «КУДиР_программа») по новым местам. Ничего не затирает."""
+    for old in (Path.home() / "КУДиР — данные", Path.home() / "КУДиР_программа"):
+        if not old.is_dir():
+            continue
+        for it in list(old.iterdir()):
+            if it.name == "code" or it.name.startswith("."):
+                continue
+            dest = (user if it.name in USER_ITEMS else service) / it.name
+            if dest.exists():
+                if it.is_dir() and not any(dest.iterdir()):          # пустую заготовку заменяем настоящей папкой
+                    try:
+                        dest.rmdir()
+                    except OSError:
+                        continue
+                else:
+                    continue
             try:
-                d.mkdir(parents=True, exist_ok=True)
-                for it in old.iterdir():
-                    if it.name != "code" and not it.name.startswith("."):
-                        shutil.move(str(it), str(d / it.name))
+                shutil.move(str(it), str(dest))
             except OSError:
                 pass
-    else:
-        d = Path(__file__).resolve().parent
+
+
+def _data_dir():
+    d = _service_dir()
     d.mkdir(parents=True, exist_ok=True)
+    u = _user_dir(d)
+    u.mkdir(parents=True, exist_ok=True)
+    if getattr(sys, "frozen", False) and not os.environ.get("KUDIR_DATA"):
+        _migrate(d, u)
     bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     for name in ("counterparties.json", "kudir_template.xlsx"):          # при первом запуске кладём заготовки
         if not (d / name).exists() and (bundle / name).exists():
@@ -93,6 +130,7 @@ def _data_dir():
 
 
 DATA_DIR = _data_dir()
+USER_DIR = _user_dir(DATA_DIR)
 REF_FILE = DATA_DIR / "counterparties.json"   # общая база: ИНН -> как писать в КУДиР (для всех фермеров)
 FARMERS_DIR = DATA_DIR / "farmers"            # поправки по каждому фермеру: farmers/<имя>.json (если у него название пишется иначе)
 SHEETS = ["1 полугодие ЕСХН", "2 полугодие ЕСХН"]
@@ -575,7 +613,7 @@ def learn_names(kudir_path, names):
 
 
 def name_matches(known, raw):
-    """Подходит ли название из КУДиР («ИП Сурашев Р.Р.», «АО РосАгроЛизинг») к названию из выписки (полное, капсом, с формой собственности)."""
+    """Подходит ли название из КУДиР («ИП Иванов А.А.», «АО Пример») к названию из выписки (полное, капсом, с формой собственности)."""
     k, r = _tokens(known), _tokens(raw)
     main = [w for w in k if len(w) > 1]
     inits = [w for w in k if len(w) == 1]
@@ -584,7 +622,7 @@ def name_matches(known, raw):
     for w in main:
         if not any(x == w or (len(w) >= 5 and x.startswith(w)) or (len(x) >= 6 and w.startswith(x)) for x in r):
             return False
-    if inits:                                    # «Сурашев Р.Р.» — инициалы должны совпасть с именем и отчеством в выписке
+    if inits:                                    # «Иванов А.А.» — инициалы должны совпасть с именем и отчеством в выписке
         rest = [x for x in r if not any(x == w or x.startswith(w) for w in main)]
         if len(rest) >= len(inits) and [x[0] for x in rest[:len(inits)]] != inits:
             return False
@@ -691,7 +729,7 @@ CASH_SHORT_WORDS = ["прием ден", "приём ден", "внесение 
 
 
 def kudir_owner_names(path):
-    """ФИО владельца КУДиР с титульного листа (три слова с заглавной буквы, например «Болаченцев Александр Сергеевич»)."""
+    """ФИО владельца КУДиР с титульного листа (три слова с заглавной буквы, например «Иванов Александр Сергеевич»)."""
     try:
         wb = openpyxl.load_workbook(path, read_only=False)
     except Exception:  # noqa: BLE001
@@ -707,7 +745,7 @@ def kudir_owner_names(path):
 
 
 def depositor_is_farmer(text):
-    """В тексте есть тот же человек, что и владелец КУДиР: совпадают фамилия и ИНИЦИАЛЫ («Болаченцев А.С.» / «БОЛАЧЕНЦЕВ АЛЕКСАНДР СЕРГЕЕВИЧ»)."""
+    """В тексте есть тот же человек, что и владелец КУДиР: совпадают фамилия и ИНИЦИАЛЫ («Иванов А.С.» / «ИВАНОВ АЛЕКСАНДР СЕРГЕЕВИЧ»)."""
     low = str(text).lower().replace("ё", "е")
     for full in FARMER_NAMES:
         parts = full.lower().replace("ё", "е").split()
@@ -2236,6 +2274,238 @@ def razb_enp(ws, skipped):
 
 
 # ───────────────────────── 6. Запуск ─────────────────────────
+DATA_BUNDLED = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+# ───────────────────────── Шаблон из КУДиР человека ─────────────────────────
+LAYOUT_NEED = ("num", "B", "E", "F", "H", "K", "N")       # без этих колонок строки в КУДиР вносить некуда
+
+
+def layout_report(path):
+    """Как устроены листы полугодий в этом КУДиР: {'ok': bool, 'problem': текст, 'sig': {лист: {колонка: номер}}}."""
+    try:
+        wb = openpyxl.load_workbook(path)
+    except Exception as e:  # noqa: BLE001
+        return dict(ok=False, problem=f"файл не открылся ({type(e).__name__})", sig={})
+    halves = _half_sheets(wb)
+    if len(halves) < 2:
+        return dict(ok=False, problem="нет листов «1 полугодие» и «2 полугодие» (форма КУДиР для ЕСХН)", sig={})
+    sig = {}
+    for h, ws in halves.items():
+        try:
+            head_row, cols = kudir_columns(ws)
+            if not head_row:
+                return dict(ok=False, problem=f"на листе «{ws.title}» не нашла шапку таблицы", sig={})
+            L = template_layout(ws)
+        except Exception:  # noqa: BLE001
+            return dict(ok=False, problem=f"лист «{ws.title}» устроен непривычно: колонки не разобрала", sig={})
+        miss = [k for k in LAYOUT_NEED if not L.get(k)]
+        if miss:
+            return dict(ok=False, problem=f"на листе «{ws.title}» нет колонок: {', '.join(miss)}", sig={})
+        sig[h] = {k: v for k, v in L.items() if k != "_head" and v}
+        sig[h]["_head"] = L["_head"]
+    return dict(ok=True, problem="", sig=sig)
+
+
+def compare_with_standard(paths):
+    """Сверка КУДиР человека с нашим шаблоном. Для каждого: same — устроен так же, differs — иначе, но работать можно, bad — не наша форма."""
+    std = layout_report(str(DATA_BUNDLED / "kudir_template.xlsx"))
+    out = []
+    for p in paths:
+        r = layout_report(p)
+        if not r["ok"]:
+            out.append(dict(file=Path(p).name, status="bad", problem=r["problem"]))
+        elif r["sig"] == std["sig"]:
+            out.append(dict(file=Path(p).name, status="same", problem=""))
+        else:
+            out.append(dict(file=Path(p).name, status="differs", problem="", sigkey=json.dumps(r["sig"], sort_keys=True)))
+    return out
+
+
+def _copy_sheet(src, dst):
+    """Копирует лист между книгами: значения, оформление, ширины, высоты, объединённые ячейки."""
+    for row in src.iter_rows():
+        for c in row:
+            d = dst.cell(c.row, c.column)
+            d.value = c.value
+            if c.has_style:
+                d.font, d.fill, d.border = copy(c.font), copy(c.fill), copy(c.border)
+                d.alignment, d.number_format, d.protection = copy(c.alignment), c.number_format, copy(c.protection)
+    for k, dim in src.column_dimensions.items():
+        dst.column_dimensions[k].width = dim.width
+        dst.column_dimensions[k].hidden = dim.hidden
+    for k, dim in src.row_dimensions.items():
+        dst.row_dimensions[k].height = dim.height
+    for m in src.merged_cells.ranges:
+        dst.merge_cells(str(m))
+    dst.sheet_view.showGridLines = src.sheet_view.showGridLines
+
+
+def make_template(src_path, dst_path, keep_rows=10):
+    """Делает шаблон из КУДиР человека: его листы полугодий (пустые, 10 заготовок строк) + наш стандартный титульный лист.
+    Возвращает текст ошибки или None. Личные данные не переносятся: титульный лист берётся наш чистый, строки операций очищаются."""
+    rep = layout_report(src_path)
+    if not rep["ok"]:
+        return "Этот КУДиР не подходит: " + rep["problem"]
+    wb = openpyxl.load_workbook(src_path)
+    halves = _half_sheets(wb)
+    keep = {ws.title for ws in halves.values()}
+    for ws in list(wb.worksheets):                        # лишние листы (титульный, разделы, разбивка, документы) убираем
+        if ws.title not in keep:
+            wb.remove(ws)
+    for ws in halves.values():                            # формулы остальных листов не должны ссылаться на убранные
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("=") and "!" in c.value:
+                    names = re.findall(r"(?:'([^']+)'|([A-Za-z0-9_]+))!", c.value)
+                    if any((a or b) not in keep for a, b in names):
+                        c.value = None                    # ссылка на убранный лист: чистим, пересчитывать нечего
+    for ws in halves.values():
+        head_row = template_layout(ws)["_head"]
+        first = head_row + 2
+        tot = _total_row(ws, first)
+        if not tot:
+            return f"На листе «{ws.title}» не нашла строку «Итого за …» — не понимаю, где кончаются операции."
+        for r in range(first, tot):
+            for c in ws[r]:
+                if isinstance(c, openpyxl.cell.cell.MergedCell):
+                    continue
+                v = c.value
+                c.comment = None
+                if v is None:
+                    continue
+                if isinstance(v, str) and v.startswith("=") and "!" not in v and "ROW(" in v.upper():
+                    continue                              # нумерация строк
+                if isinstance(v, str) and v.startswith("=") and "!" not in v and "SUM(" in v.upper() and ":" in v:
+                    continue                              # итог по строке, например =SUM(N5:O5)
+                c.value = None
+        n = tot - first
+        if n > keep_rows:
+            _move_tail(wb, ws, tot, -(n - keep_rows))
+    std = openpyxl.load_workbook(str(DATA_BUNDLED / "kudir_template.xlsx"))
+    t = wb.create_sheet(std.worksheets[0].title, 0)
+    _copy_sheet(std.worksheets[0], t)
+    for nm in list(wb.defined_names):                     # имена диапазонов могут ссылаться на убранные листы
+        del wb.defined_names[nm]
+    for w in wb.worksheets:
+        w.print_area = None
+        w.print_title_rows = None
+    wb.properties.creator = wb.properties.lastModifiedBy = wb.properties.title = wb.properties.description = wb.properties.subject = None
+    wb.properties.keywords = wb.properties.category = None
+    wb.save(dst_path)
+    return None
+
+
+def template_selftest(path):
+    """Проверка готового шаблона: вносим в него тестовую строку и читаем её обратно. Возвращает (ошибка или None, предпросмотр)."""
+    import tempfile
+    op = dict(date="15.03.2026", debit="1234.56", credit=None, docno="999001", doc_type="Платежное поручение", cp_inn="7707083893",
+              cp_name="ТЕСТОВЫЙ БАНК", purpose="Комиссия за обслуживание счёта", bank="sber")
+    op["debit"] = Decimal(op["debit"])
+    try:
+        row, flags = classify(op, NamedRef({}), "sber")
+        tmp = Path(tempfile.mkdtemp(prefix="tpl_")) / "t.xlsx"
+        write_draft([(op, row, flags)], [], str(tmp), {}, {}, base=str(path), summaries=[])
+        k = kudir_rows(str(tmp))
+        got = k.get(("999001", Decimal("1234.56")))
+        if not got:
+            return "Тестовая строка не нашлась в шаблоне после записи: колонки определены неверно.", None
+        wb = openpyxl.load_workbook(str(tmp))
+        ws = _half_sheets(wb)[1]
+        L = template_layout(ws)
+        r = next((r for r in range(L["_head"] + 2, ws.max_row + 1) if str(ws.cell(r, L["C"]).value) == "999001"), None)
+        if r is None:
+            return "Тестовая строка записалась не туда, где ждёт шапка.", None
+        if ws.cell(r, L["N"]).value in (None, ""):
+            return "Сумма попала не в ту колонку.", None
+        tot = _total_row(ws, r)
+        f = str(ws.cell(tot, L["N"]).value or "") if tot else ""
+        m = re.search(r"SUM\(\$?[A-Z]+\$?(\d+):\$?[A-Z]+\$?(\d+)\)", f.upper())
+        if not m or not (int(m.group(1)) <= r <= int(m.group(2))):
+            return "Итог в шаблоне не охватывает новую строку.", None
+        heads = []
+        for rr in range(1, L["_head"] + 2):
+            heads.append([str(ws.cell(rr, cc).value or "").replace("\n", " ").strip() for cc in range(1, ws.max_column + 1)])
+        used = [i for i in range(ws.max_column) if any(h[i] for h in heads) or str(ws.cell(r, i + 1).value or "").strip()]
+        prev = dict(head=[[h[i] for i in used] for h in heads[-2:]],
+                    row=[(lambda v: "1" if isinstance(v, str) and v.upper().startswith("=ROW(") else (lambda v: v.strftime("%d.%m.%Y") if isinstance(v, datetime.datetime) else str(v if v is not None else "").replace("\n", " "))(v))(ws.cell(r, i + 1).value) for i in used])
+        return None, prev
+    except SystemExit as e:
+        return f"Не получилось внести тестовую строку: {e}", None
+    except Exception as e:  # noqa: BLE001
+        return f"Не получилось внести тестовую строку ({type(e).__name__}: {e}).", None
+
+
+MEMORY_DIR = DATA_DIR / "_память"           # платежи из выписок, по которым делались черновики: нужны, чтобы научиться на исправленном черновике
+
+
+def remember_draft(out, ops, own_inns):
+    """Запоминает платежи, из которых сделан черновик (только на этом компьютере, в папке данных)."""
+    try:
+        import pickle
+        MEMORY_DIR.mkdir(exist_ok=True)
+        with (MEMORY_DIR / (Path(out).stem + ".ops")).open("wb") as f:
+            pickle.dump(dict(ops=ops, own=set(own_inns), t=time.time()), f)
+        old = sorted(MEMORY_DIR.glob("*.ops"), key=lambda p: p.stat().st_mtime)[:-60]       # храним последние 60
+        for p in old:
+            p.unlink()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def learn_from_drafts(paths, farmer, names):
+    """Человек исправил черновик и принёс его обратно: находим платежи, из которых он сделан (по номерам операций),
+    и учимся на разнице «как написала программа» и «как исправил человек»."""
+    import pickle
+    mem = []
+    for p in MEMORY_DIR.glob("*.ops") if MEMORY_DIR.exists() else []:
+        try:
+            with p.open("rb") as f:
+                mem.append(pickle.load(f))
+        except Exception:  # noqa: BLE001
+            continue
+    if not mem:
+        print("⚠ Программа ещё не делала черновиков на этом компьютере (или память очищена), поэтому не знает, что было в выписке. "
+              "Сначала сделайте черновик по выписке, исправьте его и принесите сюда.")
+        return 1
+    common, fref = load_ref(farmer)
+    rules = load_rules(farmer)
+    tot = 0
+    for kp in paths:
+        k = kudir_rows(kp)
+        ops, own, seen = [], set(), set()
+        for m in sorted(mem, key=lambda x: -x.get("t", 0)):
+            for op in m["ops"]:
+                key = (op["docno"], op["debit"] or op["credit"])
+                if key in seen or key not in k:
+                    continue
+                seen.add(key)
+                ops.append(op)
+                own |= m["own"]
+        print(f"Файл «{Path(kp).name}»: нашёл платежей из прежних выписок — {len(ops)}.")
+        if not ops:
+            print("  ⚠ Ни один платёж не совпал по номеру с тем, что делала программа. Это точно исправленный черновик, сделанный здесь?")
+            continue
+        rep = learn(ops, kp, common, fref, own, farmer)
+        save_ref(common, fref, farmer)
+        print_learn_report(rep, kp, farmer, common, verbose=True)
+        changed = learn_rules(ops, kp, {**common, **fref}, own, farmer, rules) if farmer else []
+        save_rules(farmer, rules)
+        tot += len(changed)
+        print(f"• Правки человека: запомнила новых или изменённых правил — {len(changed)} (всего у «{farmer}»: {len(rules)}).")
+        for _, was, now in changed[:20]:
+            print(f"    программа писала «{was}» → человек пишет «{now}»")
+        if not changed:
+            print("  Расхождений с тем, как пишет программа, не нашла — править было нечего.")
+        try:
+            learn_names(kp, names)
+        except Exception:  # noqa: BLE001
+            pass
+    save_names(names)
+    if tot:
+        print("Теперь в следующих черновиках программа будет писать так же, как исправил человек.")
+    return 0
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):       # старая консоль Windows (cp866/cp1251) не знает значков ✓ ⚠ — не падаем, а заменяем
         try:
@@ -2256,6 +2526,8 @@ def main(argv=None):
     ap.add_argument("--spravka", nargs="+", metavar="справка.pdf", help="справка налоговой о принадлежности сумм ЕНП (КНД 1120502): строки «зачтено с ЕНС» "
                     "вносятся в КУДиР (нужен --kudir); выписка при этом не обязательна")
     ap.add_argument("--farmer", metavar="ИМЯ", help="имя фермера: для него ведутся отдельные поправки к общей базе контрагентов")
+    ap.add_argument("--learn-draft", nargs="+", metavar="черновик.xlsx", help="учиться на черновике, который человек исправил: платежи берутся из памяти программы "
+                    "(сохраняются при каждом черновике), правки сравниваются с тем, что написала программа")
     ap.add_argument("--only-learn", action="store_true", help="только пополнить базу контрагентов из КУДиР (нужен --learn), черновик не делать")
     ap.add_argument("-o", "--out", help="куда сохранить результат")
     a = ap.parse_args(argv)
@@ -2277,6 +2549,8 @@ def main(argv=None):
               "программа узнает её по названию и запишет так же, как в КУДиР (даже если ИНН ей ещё не знаком).")
         if not a.pdf:
             return 0
+    if a.learn_draft:
+        return learn_from_drafts(a.learn_draft, a.farmer, names)
     if not a.pdf and not a.spravka:
         ap.error("укажи выписку или справку ЕНС (или --learn-names КУДиР.xlsx)")
     if a.spravka and not (a.kudir or a.existing):
@@ -2416,6 +2690,7 @@ def main(argv=None):
     write_draft(items, skipped, out, diffs, infos, base=a.template, summaries=summaries)
     marked = sum(1 for o, _, fl in items if fl or diffs.get(id(o)) or infos.get(id(o)))
     print(f"Сохранено: {out}  (новых строк: {len(items)}, из них подсвечено: {marked})")
+    remember_draft(out, all_ops, own_inns)
     return 0 if all_ok else 1
 
 

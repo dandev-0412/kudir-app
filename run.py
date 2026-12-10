@@ -16,7 +16,11 @@ def _data_dir():
     if os.environ.get("KUDIR_DATA"):
         return Path(os.environ["KUDIR_DATA"])
     if getattr(sys, "frozen", False):
-        return Path.home() / "КУДиР_программа"
+        if sys.platform.startswith("win"):
+            return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Knigovod"
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "Knigovod"
+        return Path.home() / ".local" / "share" / "Knigovod"
     return Path(__file__).resolve().parent
 
 

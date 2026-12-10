@@ -29,6 +29,14 @@ def main():
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
         for f in FILES:
             z.write(HERE / f, f)
+    import subprocess
+    chk = HERE / "clean_check.py"
+    if chk.exists():                       # в обновление не должно попасть ничего из данных клиентов
+        r = subprocess.run([sys.executable, str(chk), str(zp)] + (["--data", str(HERE / "tests")] if (HERE / "tests").exists() else []), capture_output=True, text=True)
+        print(r.stdout.strip())
+        if r.returncode != 0:
+            zp.unlink()
+            sys.exit("ОБНОВЛЕНИЕ НЕ ВЫПУЩЕНО: в нём нашлись данные клиентов.")
     sha = hashlib.sha256(zp.read_bytes()).hexdigest()
     info = {"version": ver, "notes": notes, "sha256": sha,
             "zip": f"https://raw.githubusercontent.com/{repo}/main/updates/code.zip"}
