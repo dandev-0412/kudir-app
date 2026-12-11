@@ -54,7 +54,7 @@ CREDIT_LINE_WORDS = ["предоставление овердрафта", "по�
 ENS_WORDS = ["пополнение енс", "пополнение единого налогового счета", "пополнение единого налогового счёта"]
 ENS_REASON = "ЕНС: пополнение единого налогового счёта — в расходы не идёт (расходы по налогам и взносам берутся из выписки налоговой по ЕНС)"
 INTEREST_WORDS = ["погашение текущих %", "погашение процентов", "уплата процентов"]   # проценты по кредиту -> расход
-# Как записывать проценты по кредиту (у разных фермеров формулировки отличаются): (содержание операции, расшифровка; {d} — дата договора)
+# Как записывать проценты по кредиту (у разных клиентов формулировки отличаются): (содержание операции, расшифровка; {d} — дата договора)
 INTEREST_TEXT = {"default": ("Признан расход: погашение процентов по кредиту", "% по кредиту от {d}"),
                  "rshb": ("Признан расход: погашение процентов по кредиту", "% по кредиту от {d}")}
 LEASING_WORDS = ["лизинг"]                          # платежи по договору лизинга
@@ -83,13 +83,33 @@ def _service_dir():
 
 
 def _user_dir(service):
-    """Видимая пользователю папка «Книговод»: только КУДиР фермеров и готовые черновики."""
+    """Видимая пользователю папка «Книговод»: только КУДиР клиентов и готовые черновики."""
     if os.environ.get("KUDIR_DATA") or not getattr(sys, "frozen", False):
         return service
     return Path.home() / "Книговод"
 
 
-USER_ITEMS = ("КУДиР фермеров", "Готовые черновики")
+LIB_NAME = "КУДиР клиентов"
+LEGACY_LIB_NAME = "КУДиР фермеров"            # так папка называлась раньше
+USER_ITEMS = (LIB_NAME, LEGACY_LIB_NAME, "Готовые черновики")
+
+
+def migrate_lib_name(user):
+    """Старую папку «КУДиР фермеров» переименовывает в «КУДиР клиентов» (если обе есть — переносит файлы, ничего не затирая)."""
+    old, new = Path(user) / LEGACY_LIB_NAME, Path(user) / LIB_NAME
+    try:
+        if not old.is_dir():
+            return
+        if not new.exists():
+            old.rename(new)
+            return
+        for f in [x for x in old.rglob("*") if x.is_file()]:
+            dst = new / f.relative_to(old)
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(f), str(dst))
+    except OSError:
+        pass
 
 
 def _migrate(service, user):
@@ -122,17 +142,22 @@ def _data_dir():
     u.mkdir(parents=True, exist_ok=True)
     if getattr(sys, "frozen", False) and not os.environ.get("KUDIR_DATA"):
         _migrate(d, u)
+    migrate_lib_name(u)
     bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    for name in ("counterparties.json", "kudir_template.xlsx"):          # при первом запуске кладём заготовки
-        if not (d / name).exists() and (bundle / name).exists():
+    for name in ("counterparties.json", "kudir_template.xlsx", "kudir_template_nds.xlsx"):          # при первом запуске кладём заготовки
+        if not (bundle / name).exists():
+            continue
+        if not (d / name).exists():
             shutil.copy(bundle / name, d / name)
+        elif name.startswith("kudir_template") and not (d / "template.custom").exists() and (d / name).read_bytes() != (bundle / name).read_bytes():
+            shutil.copy(bundle / name, d / name)           # шаблон обновился вместе с программой; свой шаблон человека (template.custom) не трогаем
     return d
 
 
 DATA_DIR = _data_dir()
 USER_DIR = _user_dir(DATA_DIR)
-REF_FILE = DATA_DIR / "counterparties.json"   # общая база: ИНН -> как писать в КУДиР (для всех фермеров)
-FARMERS_DIR = DATA_DIR / "farmers"            # поправки по каждому фермеру: farmers/<имя>.json (если у него название пишется иначе)
+REF_FILE = DATA_DIR / "counterparties.json"   # общая база: ИНН -> как писать в КУДиР (для всех клиентов)
+FARMERS_DIR = DATA_DIR / "farmers"            # поправки по каждому клиенту: farmers/<имя>.json (если у него название пишется иначе)
 SHEETS = ["1 полугодие ЕСХН", "2 полугодие ЕСХН"]
 DATE_RE = r"\d\d\.\d\d\.\d{4}"
 
@@ -531,6 +556,9 @@ def parse_statement(path):
 
 
 # ───────────────────────── 2. Названия контрагентов ─────────────────────────
+
+_parse_statement_raw = parse_statement
+
 def fio(f, i, o):
     return f"{f.capitalize()} {i[0].upper()}.{o[0].upper()}."
 
@@ -563,7 +591,7 @@ def _read_json(path):
 
 
 def load_ref(farmer=None):
-    """(общая база, поправки фермера). Для работы используется {**общая, **поправки}."""
+    """(общая база, поправки клиента). Для работы используется {**общая, **поправки}."""
     return _read_json(REF_FILE), _read_json(_farmer_file(farmer))
 
 
@@ -642,7 +670,7 @@ class NamedRef(dict):
         return hits[0] if hits else None
 
 
-RULES_DIR = DATA_DIR / "rules"                   # правки бухгалтера по каждому фермеру: rules/<имя>.json
+RULES_DIR = DATA_DIR / "rules"                   # правки бухгалтера по каждому клиенту: rules/<имя>.json
 
 
 def _rules_file(farmer):
@@ -690,7 +718,7 @@ def learn_rules(ops, kudir_path, ref, own_inns, farmer, rules):
         key = f"{op['cp_inn'] or '*'}|{e0}"
         seen[key][(e1, h1)] += 1
         seen_inn[e0][(e1, h1)].add(op["cp_inn"])
-    for e0, c in seen_inn.items():             # одна и та же правка у разных организаций — это общее правило фермера
+    for e0, c in seen_inn.items():             # одна и та же правка у разных организаций — это общее правило клиента
         for (e1, h1), inns in c.items():
             if len(inns) >= 2:
                 seen[f"*|{e0}"][(e1, h1)] += len(inns)
@@ -724,7 +752,7 @@ def apply_rules(items, rules):
     return done
 
 
-FARMER_NAMES = []        # ФИО фермера, чей КУДиР заполняем (берём с титульного листа КУДиР): нужно, чтобы узнать «вноситель — сам фермер»
+FARMER_NAMES = []        # ФИО клиента, чей КУДиР заполняем (берём с титульного листа КУДиР): нужно, чтобы узнать «вноситель — сам клиент»
 CASH_SHORT_WORDS = ["прием ден", "приём ден", "внесение ден", "взнос ден", "прием средств", "приём средств", "внесение средств"]
 
 
@@ -768,10 +796,53 @@ def has(p, words):
     return any(w in p for w in words)
 
 
+# ───────────────────────── НДС из назначения платежа ─────────────────────────
+VAT_FREE_RE = re.compile(r"без\s*(?:учета\s*)?ндс|ндс\s*не\s*облага|не\s*облага\w*\s*ндс|ндс\s*не\s*начис|ндс\s*не\s*обл\b|без\s*налога\s*\(?\s*ндс|ндс\s*\(?\s*0\s*%")
+VAT_RATE_RE = re.compile(r"\s*\(?\s*(\d{1,2}(?:[.,]\d+)?)\s*%\s*\)?")
+VAT_SUM_RE = re.compile(r"\s*(?:[-–—:=(]|в\s*сумме|сумма|составляет|руб\w*\.?)*\s*(\d[\d  ]*?)[.,\-](\d{2})(?![.,\-]?\d)")
+VAT_NONE_CATEGORIES = re.compile(r"енп|зар\.плата|взнос|процент|банковск|комисси|налог|займ|кредит|ндфл|алимент", re.I)
+
+
+def _money(a, b):
+    return Decimal(re.sub(r"\D", "", a) + "." + b)
+
+
+def parse_vat(purpose, gross):
+    """НДС по тексту назначения платежа. Возвращает (состояние, сумма НДС, ставка):
+       free     — «НДС не облагается» / «без НДС»: НДС нет;
+       amount   — сумма НДС названа в тексте;
+       calc     — названа только ставка, сумму посчитали (сумма × ставка / (100 + ставка));
+       unparsed — «НДС» в тексте есть, но разобрать не получилось;
+       unknown  — про НДС в тексте ничего нет."""
+    t = str(purpose or "").replace(" ", " ").lower().replace("ё", "е")
+    if VAT_FREE_RE.search(t):
+        return ("free", None, None)
+    if "ндс" not in t:
+        return ("unknown", None, None)
+    g = abs(Decimal(str(gross))) if gross not in (None, "") else None
+    for m in re.finditer("ндс", t):
+        seg = t[m.end():m.end() + 70]
+        rm = VAT_RATE_RE.match(seg)
+        rate = Decimal(rm.group(1).replace(",", ".")) if rm else None
+        sm = VAT_SUM_RE.match(seg[rm.end():] if rm else seg)
+        if sm:
+            amt = _money(sm.group(1), sm.group(2))
+            if g is None or amt <= g:
+                return ("amount", amt, rate)
+        if rate is not None and g is not None and rate > 0:
+            return ("calc", (g * rate / (100 + rate)).quantize(Decimal("0.01")), rate)
+    return ("unparsed", None, None)
+
+
+
 def classify(op, ref, bank):
     """Строка КУДиР по операции. Колонку «Документы» (P) программа не заполняет никогда: её отмечает бухгалтер."""
     row, flags = _classify(op, ref, bank)
     row["P"] = None
+    if LOAN_RE.search(op["purpose"].lower().replace("ё", "е")):
+        flags.append(LOAN_RED + ": в назначении платежа есть слово «займ» — эта строка внесена ниже таблицы и в «Итого» доходов и расходов не входит")
+        row["E"] = "Займ: " + op["purpose"]
+    row["_vat"] = parse_vat(op["purpose"], row.get("K") if row.get("K") is not None else row.get("N"))
     return row, flags
 
 
@@ -820,10 +891,10 @@ def _classify(op, ref, bank):
         product = " и ".join(names) or None
         if has(p, ["прием наличных", "приём наличных", "внесение наличных", "взнос наличных", "внесение наличн", "пополнение через банкомат"]):      # взнос наличных через банкомат
             row.update(E="Признан доход: внесение наличных", F=None, H="внесение наличных", K=amount, J="фл", P="фл")
-            flags.append("взнос наличных через банкомат: у этого фермера записывают как доход (наличная выручка); проверь, что это не собственные деньги")
-        elif has(p, CASH_SHORT_WORDS) and depositor_is_farmer(op["purpose"] + " " + op["cp_name"]):   # «прием ден. нал.», «прием денежных средств» от самого фермера
+            flags.append("взнос наличных через банкомат: у этого клиента записывают как доход (наличная выручка); проверь, что это не собственные деньги")
+        elif has(p, CASH_SHORT_WORDS) and depositor_is_farmer(op["purpose"] + " " + op["cp_name"]):   # «прием ден. нал.», «прием денежных средств» от самого клиента
             row.update(E="Признан доход: внесение наличных", F=None, H="внесение наличных", K=amount, J="фл", P="фл")
-            flags.append("внесение наличных: вноситель — сам фермер (фамилия и инициалы совпали с КУДиР); проверь, что это не собственные деньги")
+            flags.append("внесение наличных: вноситель — сам клиент (фамилия и инициалы совпали с КУДиР); проверь, что это не собственные деньги")
         elif has(p, GRANT_WORDS):
             row.update(E="Признан доход: грант" if "грант" in p else "Признан доход: субсидия",
                        F=org(), L=amount, P="+")
@@ -845,7 +916,7 @@ def _classify(op, ref, bank):
         row.update(E="Признан расход: оплата за банковское обслуживание, комиссии", F=BANK_NAME[bank],
                    H="плата за взнос наличных" if "взнос наличных" in p else "услуги банка", **plain)
         if bank == "alfa":
-            flags.append("комиссия: проверь, как у этого фермера записывают банк и тип документа")
+            flags.append("комиссия: проверь, как у этого клиента записывают банк и тип документа")
     elif "погашение комиссии" in p:
         row.update(E="Признан расход: оплата за банковское обслуживание, комиссии", F=BANK_NAME[bank],
                    H="комиссия по кредиту", **plain)
@@ -927,6 +998,9 @@ def _classify(op, ref, bank):
 
 
 ROW_RED = "возврат — проверь период"
+LOAN_RED = "займ: строка целиком красная"
+ROW_REDS = (ROW_RED, LOAN_RED)
+LOAN_RE = re.compile(r"\bзайм\w*|\bзаем\w*|\bзаём\w*", re.I)
 REF_RE = re.compile(r"(?:№|n|no\.?|пп|п/п)\s*(\d+)\s*от\s*(\d\d\.\d\d\.(?:\d{4}|\d\d))", re.I)
 
 
@@ -982,7 +1056,7 @@ def skip_reason(op, own_inns):
         return "кредит / овердрафт / основной долг — не доход и не расход"
     if has(p, SBP_WORDS):
         return "перевод по номеру телефона / оплата по QR — в КУДиР таких строк обычно нет; проверь, нет ли среди них хозяйственных расходов"
-    if has(p, CARD_WORDS) or has(p, CASH_WORDS):          # покупки картой и снятие наличных — у всех фермеров всегда мимо КУДиР
+    if has(p, CARD_WORDS) or has(p, CASH_WORDS):          # покупки картой и снятие наличных — у всех клиентов всегда мимо КУДиР
         return "оплата картой / снятие наличных — в КУДиР не вносится (на этом листе — для справки)"
     return None
 
@@ -1038,7 +1112,7 @@ def kudir_rows(path):
 
 
 def learn(ops, kudir_path, common, farmer_ref, own_inns, farmer=None):
-    """Пополняет общую базу организаций из КУДиР. Если у этого фермера организация записана иначе, чем в общей базе, —
+    """Пополняет общую базу организаций из КУДиР. Если у этого клиента организация записана иначе, чем в общей базе, —
     это идёт в его поправки. Возвращает подробный отчёт (словарь) — что нашла, что выучила нового, чего не поняла."""
     k = kudir_rows(kudir_path)
     rep = dict(ops=len(ops), matched=0, unmatched=[], no_inn=0, ambiguous=[], new_common=[], new_farmer=[], known=0, farmer_known=0)
@@ -1078,20 +1152,20 @@ def print_learn_report(rep, kudir_path, farmer, common, verbose):
     """Человеческий отчёт: чему программа научилась."""
     nc, nf = len(rep["new_common"]), len(rep["new_farmer"])
     if not verbose:
-        print(f"Справочник: в общую базу добавлено организаций — {nc}" + (f"; в поправки фермера «{farmer}» — {nf}" if farmer else ""))
+        print(f"Справочник: в общую базу добавлено организаций — {nc}" + (f"; в поправки клиента «{farmer}» — {nf}" if farmer else ""))
         return
     hist = history_rows(kudir_path)
     print(f"ОБУЧЕНИЕ{(' на КУДиР «' + Path(kudir_path).stem + '»') if kudir_path else ''}")
     print(f"• Платежей в выписках: {rep['ops']}. Нашла им пару в КУДиР: {rep['matched']}. Без пары (нет в КУДиР): {len(rep['unmatched'])}.")
     if rep["matched"] == 0:
-        print("  ⚠ Ни один платёж не нашёлся в КУДиР. Скорее всего, выписка и КУДиР за разные периоды или от разных фермеров — "
+        print("  ⚠ Ни один платёж не нашёлся в КУДиР. Скорее всего, выписка и КУДиР за разные периоды или от разных клиентов — "
               "учиться не на чем.")
     print(f"• Новых организаций в общую базу: {nc}")
     for inn, name, raw in rep["new_common"]:
         print(f"    + {inn} → {name}")
     print(f"• Уже знала, названия совпали: {rep['known'] + rep['farmer_known']}")
     if farmer or nf:
-        print(f"• У этого фермера записано не так, как у других (его поправки): {nf}")
+        print(f"• У этого клиента записано не так, как у других (его поправки): {nf}")
         for inn, was, now in rep["new_farmer"]:
             print(f"    ~ {inn}: у всех «{was}», у него «{now}»")
     if rep["ambiguous"]:
@@ -1174,7 +1248,11 @@ def template_layout(ws):
     L["H"] = find(lambda h: h.startswith("расшифровка"))
     L["I"] = find(lambda h: h == "банк")
     L["J"] = find(lambda h: h.startswith("дата документа"))
-    L["K"] = find(lambda h: h.startswith("доходы"))
+    L["K"] = find(lambda h: h.startswith("доходы") and "без ндс" not in h)
+    L["Kn"] = find(lambda h: h.startswith("доходы") and "без ндс" in h)       # доходы без НДС
+    L["Kv"] = find(lambda h: h.startswith("ндс") and "доход" in h)             # НДС с доходов
+    L["V"] = find(lambda h: h == "ндс")                                        # НДС в расходах
+    L["W"] = find(lambda h: h.startswith("сумма без"))                         # расход без НДС
     L["L"] = find(lambda h: h.startswith("субсидии"))
     L["M"] = find(lambda h: h.startswith("расходы"))
     L["N"] = find(lambda h: "безнал" in h)
@@ -1190,7 +1268,7 @@ def template_layout(ws):
 def note_targets(note):
     """Какие столбцы КУДиР надо подсветить для этого замечания (ключи колонок: C, D, E, F, H, I, K, N...)."""
     n = note.lower()
-    rules = [(ROW_RED.split(" ")[0] + " — проверь период", "E"), ("возврат: исходный", "E"), ("возврат нам:", "N"), ("возврат от нас:", "K"), ("организация узнана", "F"), ("по прошлым правкам", "E"), ("новый контрагент", "F"), ("субсидия/грант", "FH"), ("не понял", "E"), ("единый налоговый", "EH"),
+    rules = [(ROW_RED.split(" ")[0] + " — проверь период", "E"), ("займ:", "E"), ("ндс (доход):", "Kv"), ("ндс (расход):", "V"), ("возврат: исходный", "E"), ("возврат нам:", "N"), ("возврат от нас:", "K"), ("организация узнана", "F"), ("по прошлым правкам", "E"), ("новый контрагент", "F"), ("субсидия/грант", "FH"), ("не понял", "E"), ("единый налоговый", "EH"),
              ("погашение комиссии", "E"), ("комиссия:", "BI"), ("нужна ли операция", "E"), ("оплата картой", "E"), ("круглая сумма", "E"),
              ("погашение задолженности", "E"), ("бухгалтерские услуги", "N"), ("аренда транспорта", "E"),
              ("по реестру", "E"), ("допиши расшифровку", "H"), ("основное средство", "CD"), ("ремонт:", "EH"),
@@ -1205,7 +1283,7 @@ def note_targets(note):
 def cell_marks(flags, diffs_, infos_):
     """{ключ колонки: 'red'|'yellow'} и общий уровень строки. Красный — не распознано или отличается от КУДиР."""
     marks = {}
-    for note, level in [(f, "red" if f.startswith(("не распознано", "не понял", NEEDED, ROW_RED)) else "yellow") for f in flags] \
+    for note, level in [(f, "red" if f.startswith(("не распознано", "не понял", NEEDED, ROW_RED, LOAN_RED)) else "yellow") for f in flags] \
             + [(d, "red") for d in diffs_] + [(i, "yellow") for i in infos_]:
         for col in note_targets(note):
             if marks.get(col) != "red":
@@ -1301,6 +1379,76 @@ def _is_mark(cell):
 MID = "E4DFEC"      # сиреневый: строка вставлена по дате между уже существующими
 
 
+LOAN_HEAD = "Займы — не входят в доходы и расходы и в «Итого» не попадают"
+
+
+def _write_loans(wb, halves, half, loans, diffs, infos):
+    """Займы вносятся ниже таблицы полугодия (после блока «Итого»), красным, чтобы суммы не попали в формулы итогов."""
+    if half not in halves:
+        sys.exit(f"В КУДиР нет листа «{half} полугодие» — не знаю, куда вносить займы.")
+    ws = halves[half]
+    L = template_layout(ws)
+    first = L["_head"] + 2
+    table_last = max(v for k, v in L.items() if k != "_head" and isinstance(v, int))
+    red = PatternFill("solid", fgColor=RED)
+    tot = _total_row(ws, first) or first
+    last = tot
+    for r in range(ws.max_row, tot - 1, -1):
+        if any(c.value not in (None, "") for c in ws[r]):
+            last = r
+            break
+    hdr = next((r for r in range(tot, ws.max_row + 1) if str(ws.cell(r, 1).value or "").startswith("Займы —") or str(ws.cell(r, L["E"]).value or "").startswith("Займы —")), None)
+    seen = set()
+    if hdr:
+        r = hdr + 1
+        while r <= ws.max_row and ws.cell(r, L["D"]).value:
+            seen.add((str(ws.cell(r, L["C"]).value), ws.cell(r, L["D"]).value.strftime("%d.%m.%Y") if isinstance(ws.cell(r, L["D"]).value, datetime.datetime) else "",
+                      float(ws.cell(r, L["K"]).value or ws.cell(r, L["N"]).value or 0)))
+            r += 1
+        pos = r
+    else:
+        hdr = last + 2
+        ws.cell(hdr, L["E"]).value = LOAN_HEAD
+        ws.cell(hdr, L["E"]).font = Font(name="Times New Roman", size=10, bold=True, color="C00000")
+        pos = hdr + 1
+    proto = first
+    styles = {col: copy(ws.cell(proto, col)._style) for col in range(1, table_last + 1)}
+    note_cols = None
+    for c in ws[L["_head"]]:
+        if c.value == NOTE_TITLES[0]:
+            note_cols = (c.column, c.column + 1, c.column + 2)
+    n_written = 0
+    for op, row, flags in sorted(loans, key=lambda x: datetime.datetime.strptime(x[0]["date"], "%d.%m.%Y")):
+        amt = float(row.get("K") if row.get("K") is not None else (row.get("N") or 0))
+        key = (str(row.get("C")), op["date"], amt)
+        if key in seen:
+            continue
+        seen.add(key)
+        r = pos
+        for col, st in styles.items():
+            ws.cell(r, col)._style = copy(st)
+            ws.cell(r, col).fill = red
+        ws.cell(r, 1).value = None
+        for k in "BCDEFGHIJKLNPQ":
+            if L.get(k):
+                ws.cell(r, L[k]).value = row.get(k)
+        if L.get("M") and L.get("N") and L.get("O"):
+            ws.cell(r, L["M"]).value = f"=SUM({openpyxl.utils.get_column_letter(L['N'])}{r}:{openpyxl.utils.get_column_letter(L['O'])}{r})"
+        for k in "DJ":
+            if L.get(k) and isinstance(row.get(k), datetime.datetime):
+                ws.cell(r, L[k]).number_format = ws.cell(proto, L["D"]).number_format
+        if note_cols:
+            for col, v in zip(note_cols, ("; ".join(list(flags) + diffs.get(id(op), []) + infos.get(id(op), [])), op["cp_inn"], op["purpose"])):
+                c = ws.cell(r, col, v)
+                c._style = copy(styles[L["E"]])
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+                c.fill = red if col == note_cols[0] else PatternFill(fill_type=None)
+        pos += 1
+        n_written += 1
+    return [f"Займы ({n_written}) на листе «{ws.title.strip()}» внесены ниже таблицы красным и в «Итого» не входят."] if n_written else []
+
+
+
 def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
     """Дописывает новые строки в КУДиР (base_path): всё, что там было, остаётся.
     Строки, которые по дате позже последней записи, идут в конец (в пустые заготовки, а если их не хватает — вставкой перед итогами).
@@ -1309,8 +1457,10 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
     wb = openpyxl.load_workbook(base_path)
     halves = _half_sheets(wb)
     by_half = {1: [], 2: []}
+    loans_by_half = {1: [], 2: []}
     for it in items:
-        by_half[1 if int(it[0]["date"][3:5]) <= 6 else 2].append(it)
+        is_loan = any(f.startswith(LOAN_RED) for f in it[2])
+        (loans_by_half if is_loan else by_half)[1 if int(it[0]["date"][3:5]) <= 6 else 2].append(it)
     info_out = []
     yellow, red, lilac = (PatternFill("solid", fgColor=c) for c in (YELLOW, RED, MID))
     pdate = lambda op: datetime.datetime.strptime(op["date"], "%d.%m.%Y")  # noqa: E731
@@ -1365,7 +1515,44 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
         styles = {col: copy(ws.cell(proto, col)._style) for col in range(1, ws.max_column + 1)}
         pending = {}                                   # метка -> (операция, строка, замечания, вставлена_по_дате)
 
+        def vat_part(r, row):
+            """Колонки НДС (если они есть в КУДиР): сумма НДС из назначения платежа и сумма без НДС. Возвращает замечания."""
+            vk = row.get("_vat")
+            if not vk or not (L.get("V") or L.get("Kv")):
+                return []
+            state, vat, rate = vk
+            income = row.get("K") is not None
+            gross = row.get("K") if income else row.get("N")
+            if gross is None:
+                return []
+            vcol, ncol, gcol = (L.get("Kv"), L.get("Kn"), L.get("K")) if income else (L.get("V"), L.get("W"), L.get("M") or L.get("N"))
+            who = "НДС (доход)" if income else "НДС (расход)"
+            sign = -1 if gross < 0 else 1
+            out = []
+            if vcol and state in ("amount", "calc"):
+                ws.cell(r, vcol).value = float(vat) * sign
+                if sign < 0:
+                    ws.cell(r, vcol).number_format = NEG_FORMAT
+            if ncol and gcol:
+                g_ = openpyxl.utils.get_column_letter(gcol)
+                v_ = openpyxl.utils.get_column_letter(vcol) if vcol else None
+                ws.cell(r, ncol).value = f"={g_}{r}-{v_}{r}" if v_ else f"={g_}{r}"
+                if sign < 0:
+                    ws.cell(r, ncol).number_format = NEG_FORMAT
+            if state == "amount" and rate and rate > 0:           # сверка: названная сумма НДС должна сходиться со ставкой
+                exp = (abs(Decimal(str(gross))) * rate / (100 + rate)).quantize(Decimal("0.01"))
+                if abs(exp - vat) > Decimal("0.02"):
+                    out.append(f"{who}: в назначении НДС {rate}% = {vat}, а по ставке выходит {exp} — проверь")
+            elif state == "calc":
+                out.append(f"{who}: в назначении названа только ставка {rate}%, сумма НДС {vat} посчитана мной — проверь")
+            elif state == "unparsed":
+                out.append(f"{who}: слово «НДС» в назначении есть, но сумму и ставку я не разобрала — впиши НДС сама")
+            elif state == "unknown" and not VAT_NONE_CATEGORIES.search(str(row.get("E") or "") + " " + str(row.get("H") or "")):
+                out.append(f"{who}: в назначении про НДС ничего нет — проверь, облагается ли эта операция (пока записано без НДС)")
+            return out
+
         def fill(r, op, row, flags, mid, token):
+            vat_notes = []
             for col, st in styles.items():
                 ws.cell(r, col)._style = copy(st)
                 if "\\-* " in (ws.cell(r, col).number_format or ""):      # минус отрицательных сумм — вплотную к числу, а не у левого края
@@ -1384,18 +1571,20 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
                 v = row.get(key) if key != "M" else row.get("N")
                 if L.get(key) and isinstance(v, (int, float, Decimal)) and v < 0:
                     ws.cell(r, L[key]).number_format = NEG_FORMAT
+            vat_notes = vat_part(r, row)
+            flags = list(flags) + vat_notes
             notes = list(flags) + diffs.get(id(op), []) + infos.get(id(op), [])
             if mid:
                 for col in range(1, table_last + 1):
                     ws.cell(r, col).fill = lilac
-            if any(f.startswith(ROW_RED) for f in flags):                    # возврат в другом году: красим строку целиком
+            if any(f.startswith(ROW_REDS) for f in flags):                    # возврат в другом году / займ: красим строку целиком
                 for col in range(1, table_last + 1):
                     ws.cell(r, col).fill = red
             if notes:
                 marks = cell_marks(flags, diffs.get(id(op), []), infos.get(id(op), []))
                 for key, level in marks.items():
                     if L.get(key):
-                        ws.cell(r, L[key]).fill = red if (level == "red" or any(f.startswith(ROW_RED) for f in flags)) else yellow
+                        ws.cell(r, L[key]).fill = red if (level == "red" or any(f.startswith(ROW_REDS) for f in flags)) else yellow
                 for f in flags:                      # комментарий прямо в ячейке: что новое и как записано
                     if f.startswith(ROW_RED):
                         key, txt = "E", "Возврат: " + f.split(": ", 1)[1]
@@ -1485,8 +1674,11 @@ def write_into_kudir(base_path, items, skipped, path, diffs, infos, summaries):
                 cm = openpyxl.comments.Comment("Добавлено программой по дате.\nИсточник: " + src, "Выписки → КУДиР")
                 cm.width, cm.height = 330, 110
                 ws.cell(r, L["C"]).comment = cm
+    for half, loans in loans_by_half.items():
+        if loans:
+            info_out += _write_loans(wb, halves, half, loans, diffs, infos)
     try:
-        razb_notes = update_razbivka(wb, base_path, items, skipped)
+        razb_notes = razbivka_step(wb, base_path, [it for it in items if not any(f.startswith(LOAN_RED) for f in it[2])], skipped)
     except Exception as e:  # noqa: BLE001
         razb_notes = [f"Лист «Разбивка» не обновлён из-за ошибки: {type(e).__name__}: {e} — обнови его вручную"]
     for n in razb_notes:
@@ -1626,26 +1818,55 @@ def _skipped_sheet(wb, skipped):
                              credit=Decimal(str(row[3])) if row[3] else None, bank_text=row[4] or "", cp_name=row[5] or "",
                              purpose=row[6] or ""), row[7] or ENS_REASON))
         del wb["ЕНС"]
-    if ens:
+        had_ens = True
+    else:
+        had_ens = False
+    if ens or had_ens:                                     # лист ЕНС из шаблона остаётся и пустым (человек сам решит, нужен ли он)
         _skipped_sheet_one(wb, ens, "ЕНС", "Пояснение")
     _skipped_sheet_one(wb, [x for x in skipped if not (x[1] == ENS_REASON or x[1].startswith(ENS_PREFIX))], "Не вошло в черновик", "Почему пропущено")
 
 
+ENS_NOTE = ("Этот лист нужен тем, у кого есть работники. Пополнение ЕНС не считается расходом: расходом признаётся только списание с ЕНС налогов и взносов за работников. "
+            "Поэтому ЕНС вынесен на отдельный лист: так операции не теряются. По справке ЕНС (КНД 1120502) Книговод раскладывает списания по строкам КУДиР, а здесь остаётся список самих пополнений. "
+            "Как пользоваться: загрузите справку вместе с выпиской, и список заполнится сам; можно вносить и вручную. Если работников нет, лист можно удалить.")
+
+
 def _skipped_sheet_one(wb, skipped, title, last_head):
-    """Лист со списком операций: крупный шрифт, перенос текста, строки по высоте текста, итоги."""
+    """Лист со списком операций: перенос текста, строки по высоте текста, итоги. Лист «ЕНС» оформлен как листы полугодий КУДиР (Times New Roman, голубая шапка, чёрная сетка)."""
     ws2 = wb.create_sheet(title)
-    f, bold = Font(name="Arial", size=12), Font(name="Arial", size=12, bold=True)
-    head_fill = PatternFill("solid", fgColor="D9E2F3")
+    kudir_style = title == "ЕНС"
+    if kudir_style:
+        f, bold = Font(name="Times New Roman", size=9), Font(name="Times New Roman", size=9, bold=True)
+        head_font = Font(name="Times New Roman", size=8, bold=True, italic=True)
+        head_fill = PatternFill("solid", fgColor="DDEBF7")
+        line = Side(style="thin", color="000000")
+        body_h = "center"
+    else:
+        f, bold = Font(name="Arial", size=12), Font(name="Arial", size=12, bold=True)
+        head_font, head_fill = bold, PatternFill("solid", fgColor="D9E2F3")
+        line = Side(style="thin", color="BFBFBF")
+        body_h = None
     group_fill = PatternFill("solid", fgColor="F2F2F2")
-    widths = [13, 11, 15, 15, 20, 32, 75, 55]
+    widths = [13, 11, 15, 15, 20, 32, 75, 55] if not kudir_style else [11, 10, 13, 13, 16, 28, 60, 40]
     heads = ["Дата", "№", "Списано", "Поступило", "Банк", "Кто", "Назначение платежа", last_head]
+    if kudir_style:
+        ws2.append(["ЕНС — пополнения единого налогового счёта"])
+        ws2["A1"].font = Font(name="Times New Roman", size=12, bold=True)
+        ws2.append([ENS_NOTE])
+        ws2["A2"].font = Font(name="Times New Roman", size=9, italic=True, color="595959")
+        ws2["A2"].alignment = Alignment(wrap_text=True, vertical="top")
+        ws2.merge_cells("A2:H2")
+        ws2.row_dimensions[2].height = 66
+        ws2.append([])
     ws2.append(heads)
-    for c in ws2[1]:
-        c.font, c.fill = bold, head_fill
+    hr = ws2.max_row
+    for c in ws2[hr]:
+        c.font, c.fill = head_font, head_fill
         c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
-    ws2.row_dimensions[1].height = 30
-    thin = Side(style="thin", color="BFBFBF")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        if kudir_style:
+            c.border = Border(left=line, right=line, top=line, bottom=line)
+    ws2.row_dimensions[hr].height = 30 if not kudir_style else 24
+    border = Border(left=line, right=line, top=line, bottom=line)
 
     def lines(text, width):
         return sum(max(1, -(-len(part) // max(1, int(width * 0.95)))) for part in str(text or "").split("\n"))
@@ -1662,15 +1883,24 @@ def _skipped_sheet_one(wb, skipped, title, last_head):
         r = ws2.max_row
         for c in ws2[r]:
             c.font, c.border = f, border
-            c.alignment = Alignment(wrap_text=True, vertical="top")
+            c.alignment = Alignment(wrap_text=True, vertical="top" if not kudir_style else "center", horizontal=body_h if c.column in (1, 2, 3, 4, 5) else None)
         for col in (3, 4):
             ws2.cell(r, col).number_format = "#,##0.00"
         n = max(lines(ws2.cell(r, i + 1).value, w) for i, w in enumerate(widths) if i not in (2, 3))
-        ws2.row_dimensions[r].height = max(24, 17 * n + 6)
+        ws2.row_dimensions[r].height = max(24, (17 if not kudir_style else 13) * n + 6)
+    if kudir_style and not skipped:                  # пустой лист (шаблон): показываем несколько пустых строк с сеткой
+        for _ in range(8):
+            ws2.append([None] * 8)
+            for c in ws2[ws2.max_row]:
+                c.font, c.border = f, border
+                if c.column in (3, 4):
+                    c.number_format = "#,##0.00"
     for i, w in enumerate(widths, start=1):
         ws2.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
-    ws2.freeze_panes = "A2"
+    ws2.freeze_panes = f"A{hr + 1}"
     ws2.sheet_view.zoomScale = 110
+    if kudir_style and not skipped:
+        return
     ws2.append([])
     ws2.append(["Итого по причинам"])
     ws2.cell(ws2.max_row, 1).font = bold
@@ -1688,11 +1918,11 @@ def _skipped_sheet_one(wb, skipped, title, last_head):
             cell.alignment = Alignment(wrap_text=True, vertical="top")
         for col in (3, 4):
             ws2.cell(r, col).number_format = "#,##0.00"
-        ws2.row_dimensions[r].height = max(24, 17 * lines(reason, 55) + 6)
+        ws2.row_dimensions[r].height = max(24, (17 if not kudir_style else 13) * lines(reason, 55) + 6)
 
 
 def write_draft(items, skipped, path, diffs=None, infos=None, base=None, summaries=None):
-    """Результат = КУДиР `base` (КУДиР фермера или пустой шаблон) + новые строки."""
+    """Результат = КУДиР `base` (КУДиР клиента или пустой шаблон) + новые строки."""
     base = base or str(DATA_DIR / "kudir_template.xlsx")
     if not Path(base).exists():
         sys.exit("Не найден kudir_template.xlsx (лежит в папке с данными программы) — без него новый КУДиР не создать.")
@@ -1881,6 +2111,87 @@ def kudir_inn(path):
     return None
 
 
+# ───────────────────────── Проверка: та ли это выписка для этого КУДиР ─────────────────────────
+_NOT_SURNAME = {"кудир", "есхн", "усн", "пример", "книга", "черновик", "клиент", "кфх", "гкфх", "год", "копия", "новый", "файл", "готовый", "ооо"}
+
+
+def _inorm(t):
+    return re.sub(r"\s+", " ", str(t or "")).lower().replace("ё", "е")
+
+
+def statement_header(path):
+    """Шапка выписки (где указан владелец счёта): первые строки PDF или Excel."""
+    try:
+        if Path(path).suffix.lower() in (".xlsx", ".xlsm"):
+            ws = openpyxl.load_workbook(path, data_only=True, read_only=True).worksheets[0]
+            rows = []
+            for i, r in enumerate(ws.iter_rows(values_only=True)):
+                if i >= 14:
+                    break
+                rows.append(" ".join(str(x) for x in r if x not in (None, "")))
+            return " ".join(rows)
+        with pdfplumber.open(path) as pdf:
+            return " ".join((pdf.pages[0].extract_text() or "").split("\n")[:16])
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def statement_owner_name(head):
+    """Как владелец счёта назван в шапке выписки (для показа человеку), или None."""
+    h = re.sub(r"\s+", " ", head)
+    for rx in (r"ПРЕДПРИНИМАТЕЛЬ ([А-ЯЁ\-]+(?: [А-ЯЁ\-]+){1,2})", r"(?:Наименование:|Владелец сч[её]та:?|Клиент:?)\s*(?:Индивидуальный предприниматель |ГЛАВА КРЕСТЬЯНСКОГО \(ФЕРМЕРСКОГО\) ХОЗЯЙСТВА |ГЛАВА КФХ )?([А-ЯЁ][А-Яа-яЁё\-]+(?: [А-ЯЁ][А-Яа-яЁё\-]+){1,2})",
+               r"Индивидуальный предприниматель ([А-ЯЁ][а-яё\-]+(?: [А-ЯЁ][а-яё\-]+){1,2})"):
+        m = re.search(rx, h)
+        if m:
+            return m.group(1).title()
+    return None
+
+
+def book_identity(kudir_path, farmer):
+    """Кто владелец КУДиР: ИНН с титульного листа, ФИО оттуда же, фамилия из названия файла и из имени клиента."""
+    inn, names, words = None, [], []
+    if kudir_path:
+        inn = kudir_inn(kudir_path)
+        names = kudir_owner_names(kudir_path)
+        words += re.findall(r"[А-ЯЁ][а-яё\-]{3,}", Path(kudir_path).stem)
+    words += re.findall(r"[А-ЯЁ][а-яё\-]{3,}", str(farmer or ""))
+    surn = {_inorm(n.split()[0]) for n in names} | {_inorm(w) for w in words if _inorm(w) not in _NOT_SURNAME}
+    shown = names[0] if names else (Path(kudir_path).stem if kudir_path else str(farmer or "")).strip()
+    return dict(inn=inn, surnames={x for x in surn if len(x) >= 4}, shown=shown)
+
+
+def identity_problem(stmt_paths, kudir_path=None, farmer=None):
+    """Если владелец выписки и владелец КУДиР, похоже, разные люди — возвращает текст для человека, иначе None.
+    Сначала сверяется ИНН (титульный лист КУДиР ↔ ИНН владельца счёта в выписке), если его нет — фамилия (титульный лист, название файла, имя клиента)."""
+    book = book_identity(kudir_path, farmer)
+    if not book["inn"] and not book["surnames"]:
+        return None
+    for p in stmt_paths:
+        head = statement_header(p)
+        hl = _inorm(head)
+        same = None
+        if book["inn"]:
+            if book["inn"] in re.sub(r"[ \-]", "", head):
+                same = True
+            else:
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        own = {i for i in _parse_statement_raw(p)[3] if len(i) == 12}
+                except BaseException:  # noqa: BLE001
+                    own = set()
+                if own:
+                    same = book["inn"] in own
+        if same is None and book["surnames"] and hl.strip():
+            if re.search(r"предпринимател|хозяйств|кфх|ип\b|владелец|клиент|наименование", hl):
+                same = any(s[:max(4, len(s) - 2)] in hl for s in book["surnames"])
+        if same is False:
+            who = statement_owner_name(head)
+            return (f"ФИО не совпадают. В выписке «{Path(p).name}» владелец счёта: {who or 'другой человек (по ИНН)'}, "
+                    f"а КУДиР принадлежит: {(book['shown'] or 'другому человеку').rstrip('.')}.")
+    return None
+
+
+
 def ens_items(spr_paths, kudir_path, farmer_names=()):
     """Из справок(и) -> (items, skipped, report_lines). items — строки в формате общей записи (op, row, flags)."""
     items, skipped, rep = [], [], []
@@ -2059,7 +2370,7 @@ def razb_rows_of(path):
             continue
         for r in range(head_row + 2, ws.max_row + 1):
             d, e = ws.cell(r, 4).value, ws.cell(r, 5).value
-            if not isinstance(d, datetime.datetime) or not e:
+            if not isinstance(d, datetime.datetime) or not e or str(e).startswith("Займ"):
                 continue
             inc = sum((ws.cell(r, c).value for c in (cols["income"], cols["subsidy"]) if c and isinstance(ws.cell(r, c).value, (int, float))), 0)
             exp = sum((ws.cell(r, c).value for c in (cols["bez"], cols["cash"]) if c and isinstance(ws.cell(r, c).value, (int, float))), 0)
@@ -2069,12 +2380,238 @@ def razb_rows_of(path):
     return out
 
 
+# ───────────────────────── Лист «Разбивка» с формулами (наш) ─────────────────────────
+RAZB_MODE = None        # None — как раньше (дописываем чужую «Разбивку», если есть); True — человек поставил «сделать разбивку»; False — не ставил
+
+
+def razbivka_step(wb, base_path, items, skipped):
+    """Что делать с листом «Разбивка» в этом черновике — зависит от галочки «сделать разбивку»."""
+    name = next((n for n in wb.sheetnames if "разбив" in n.lower()), None)
+    auto = bool(name) and "считается сама" in str(wb[name]["B1"].value or "").lower()
+    new_file = Path(base_path).name.startswith("kudir_template")
+    if name and "пустой шаблон" in str(wb[name]["A2"].value or "").lower():     # пустой лист из шаблона: подсказка + 2 строки-образца
+        if not new_file or RAZB_MODE is None:
+            return []
+        del wb[name]
+        if RAZB_MODE is True:
+            add_auto_razbivka(wb)
+            return ["Добавлен лист «Разбивка»: расходы и доходы по категориям, считается сама из строк КУДиР."]
+        return []
+    if RAZB_MODE is False:
+        if auto and new_file:
+            del wb[name]                      # в шаблоне лист есть как образец; человек его не просил
+        return []
+    if RAZB_MODE is True and not name:
+        add_auto_razbivka(wb)
+        return ["Добавлен лист «Разбивка»: расходы и доходы по категориям, считается сама из строк КУДиР."]
+    return update_razbivka(wb, base_path, items, skipped)
+
+
+_RZ_EXP = [   # порядок важен: как в razb_cat — первая подошедшая категория забирает строку
+    ("ндфл", "Подоходный налог (НДФЛ)", "НДФЛ за работников", [("ндфл",)]),
+    ("зарплата", "Зарплата", "оплата труда", [("оплату труда", "зар.плата")]),
+    ("осфр", "Страховые взносы: ОСФР", "от несчастных случаев и профзаболеваний", [("на осс от нс",)]),
+    ("фнс", "Страховые взносы: ФНС", "за работников", [("распределяемые по видам",)]),
+    ("ип_взносы", "Взносы за ИП", "фиксированные взносы", [("совокупном фиксированном",)]),
+    ("бух", "Бухгалтерское обслуживание", "", [("бух",)]),
+    ("проценты", "Проценты по кредиту", "", [("процент",)]),
+    ("комиссии", "Банковское обслуживание, комиссии", "", [("банковское обслуживание",)]),
+    ("лизинг", "Лизинг", "", [("лизинг",)]),
+    ("ос", "Основные средства (техника, оборудование)", "", [("основных средств",)]),
+    ("ремонт", "Ремонт", "", [("ремонт",)]),
+    ("апробация", "Апробация семян", "", [("апробац", "отбор проб")]),
+    ("масло", "ГСМ: масло, смазки, антифриз", "", [("гсм", "дизельн"), ("масл", "смазк", "тосол", "антифриз", "*")]),
+    ("дт", "ГСМ: дизельное топливо", "", [("гсм", "дизельн")]),
+    ("запчасти", "Запчасти", "", [("запчаст",)]),
+    ("семена", "Семена", "", [("семен",)]),
+    ("удобрения", "Удобрения", "", [("удобрен",)]),
+    ("пав", "ПАВ", "", [("оплата за пав", "оплата пав")]),
+    ("сзр", "СЗР (средства защиты растений)", "", [("сзр",)]),
+    ("электро", "Электроэнергия", "", [("электроэнерг",)]),
+    ("строй", "Стройматериалы", "", [("стройматериал",)]),
+    ("корма", "Корма", "", [("корм",)]),
+    ("вет_услуги", "Ветеринарные услуги", "", [("вет.услуг",)]),
+    ("вет_препараты", "Ветеринарные препараты", "", [("вет.препарат",)]),
+    ("крс", "Покупка скота (КРС)", "", [("крс",)]),
+    ("транспорт", "Транспортные услуги", "", [("транспортных услуг",)]),
+    ("сторонние", "Услуги сторонних организаций", "лаборатории, регистрация и т.п.", [("услуг сторонних организаций",)]),
+    ("связь", "Услуги связи", "", [("услуг связи",)]),
+    ("аренда_земли", "Аренда земли", "", [("аренд",), ("земл",)]),
+    ("аренда_имущества", "Аренда имущества и транспорта", "", [("аренд",), ("!земл",)]),
+    ("прочие_тмц", "Прочие ТМЦ", "", [("материальный расход: прочее",)]),
+]
+_RZ_CROPS = [("картофель", "картофель"), ("пшениц", "пшеница"), ("ячмень", "ячмень"), ("рапс", "рапс"), ("лен", "лён"), ("подсолнечник", "подсолнечник"),
+             ("овес", "овёс"), ("горох", "горох"), ("гречиха", "гречиха"), ("молоко", "молоко")]
+
+
+def add_auto_razbivka(wb):
+    """Добавляет лист «Разбивка»: суммы по категориям считаются формулами из листов полугодий (по колонкам «Содержание операции» и «Расшифровка»).
+    Правила категорий — те же, что в razb_cat. Колонки находятся по заголовкам, поэтому работает с любым КУДиР ЕСХН."""
+    from openpyxl.utils import get_column_letter as CL
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    halves = _half_sheets(wb)
+    if set(halves) != {1, 2}:
+        raise ValueError("нет листов «1 полугодие» и «2 полугодие»")
+    info = {}
+    for h, w in halves.items():
+        L = template_layout(w)
+        if not all(L.get(k) for k in ("E", "H", "K", "D")) or not (L.get("M") or L.get("N")):
+            raise ValueError("в КУДиР не нашлись нужные колонки")
+        info[h] = (w.title, L)
+    if "Разбивка" in wb.sheetnames:
+        del wb["Разбивка"]
+    ws = wb.create_sheet("Разбивка", max(wb.sheetnames.index(t) for t, _ in info.values()) + 1)
+    LAST = 2000
+
+    def col(h, key):
+        t, L = info[h]
+        c = CL(L[key] if key in L and L[key] else L["N"])
+        return f"'{t}'!${c}${L['_head'] + 2}:${c}${LAST}"
+
+    def has(h, words, both=False):
+        e = col(h, "E") if not both else f'{col(h, "E")}&" "&{col(h, "H")}'
+        return "((" + "+".join(f'ISNUMBER(SEARCH("{w}",{e}))' for w in words) + ")>0)"
+
+    def term(h, group):
+        if group and group[-1] == "*":                     # поиск ещё и в «Расшифровке»
+            return has(h, group[:-1], both=True)
+        if len(group) == 1 and group[0].startswith("!"):
+            return "(1-" + has(h, [group[0][1:]]) + ")"
+        return has(h, list(group))
+
+    def rule(h, rules):
+        parts = [term(h, g) for g in rules]
+        return "*".join(parts)
+
+    def is_income(h):
+        return f'ISNUMBER(SEARCH("доход",LEFT({col(h, "E")},20)))'
+
+    def is_loan(h):
+        return f'(LEFT({col(h, "E")},4)="Займ")'
+
+    def exp_formula(h, idx):
+        mine = rule(h, _RZ_EXP[idx][3])
+        earlier = "".join(f"*(1-({rule(h, _RZ_EXP[j][3])}))" for j in range(idx))
+        amount = col(h, "M") if info[h][1].get("M") else col(h, "N")
+        return f"=SUMPRODUCT((1-{is_income(h)})*(1-{is_loan(h)})*{mine}{earlier}*{amount})"
+
+    def inc_formula(h, kind, crop=None):
+        E = col(h, "E")
+        nal = has(h, ["наличн"]); usl = has(h, ["с/х услуг"]); prod = has(h, ["с/х продукц"]); sub = has(h, ["субсиди", "грант"]); pr = has(h, ["прочее"])
+        base = f"{is_income(h)}"
+        if kind == "внесено":
+            cond = f"{base}*{nal}"
+        elif kind == "услуги":
+            cond = f"{base}*(1-{nal})*{usl}"
+        elif kind == "продукция":
+            cond = f"{base}*(1-{nal})*(1-{usl})*{prod}" + (f"*{has(h, [crop])}" if crop else "")
+        elif kind == "субсидия":
+            cond = f"{base}*(1-{nal})*(1-{usl})*(1-{prod})*{sub}"
+        else:
+            cond = f"{base}*(1-{nal})*(1-{usl})*(1-{prod})*(1-{sub})*{pr}"
+        amt = col(h, "K") + ("+" + col(h, "L") if kind == "субсидия" and info[h][1].get("L") else "")
+        return f"=SUMPRODUCT({cond}*({amt}))"
+
+    T = Font(name="Times New Roman", size=10); B = Font(name="Times New Roman", size=10, bold=True)
+    G = Font(name="Times New Roman", size=9, italic=True, color="808080")
+    head = PatternFill("solid", fgColor="DDEBF7"); tot = PatternFill("solid", fgColor="F2F2F2"); warn = PatternFill("solid", fgColor="FFF2CC")
+    thin = Side(style="thin", color="999999"); box = Border(left=thin, right=thin, top=thin, bottom=thin)
+    NUM = '#,##0.00;[Red]\\-#,##0.00;"-"'
+    ws["B1"] = "Разбивка расходов и доходов по категориям — считается сама из листов «1 полугодие» и «2 полугодие»"
+    ws["B1"].font = Font(name="Times New Roman", size=12, bold=True)
+    for c, v in zip("BCDEFGIJKLM", ("РАСХОДЫ", "что входит", "I полугодие", "II полугодие", "ИТОГО", "%", "ДОХОДЫ", "I полугодие", "II полугодие", "ИТОГО", "%")):
+        ws[c + "2"] = v; ws[c + "2"].font = B; ws[c + "2"].fill = head; ws[c + "2"].border = box
+        ws[c + "2"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    r = 3; first = r
+    for i, (key, name, note, _) in enumerate(_RZ_EXP):
+        ws.cell(r, 2, name); ws.cell(r, 3, note)
+        ws.cell(r, 4, exp_formula(1, i)); ws.cell(r, 5, exp_formula(2, i)); ws.cell(r, 6, f"=D{r}+E{r}")
+        r += 1
+    last = r - 1
+    r_sum = r; ws.cell(r, 2, "ИТОГО по категориям")
+    for c in (4, 5):
+        ws.cell(r, c, f"=SUM({CL(c)}{first}:{CL(c)}{last})")
+    ws.cell(r, 6, f"=D{r}+E{r}"); r += 1
+    r_rest = r; ws.cell(r, 2, "Не отнесено к категориям"); ws.cell(r, 3, "строки, которых нет в списке — проверь их в КУДиР"); r += 1
+    r_all = r; ws.cell(r, 2, "РАСХОДЫ ПО КУДиР (все строки)")
+    for c, h in ((4, 1), (5, 2)):
+        amount = col(h, "M") if info[h][1].get("M") else col(h, "N")
+        ws.cell(r, c, f'=SUMIFS({amount},{col(h, "D")},">0",{col(h, "E")},"<>Займ*")')
+    ws.cell(r, 6, f"=D{r}+E{r}")
+    for c in (4, 5, 6):
+        ws.cell(r_rest, c, f"={CL(c)}{r_all}-{CL(c)}{r_sum}")
+    for rr in range(first, r_all + 1):
+        ws.cell(rr, 7, f"=IF($F${r_all}=0,0,F{rr}/$F${r_all})")
+        for cc in range(2, 8):
+            c = ws.cell(rr, cc); c.border = box
+            c.font = B if rr in (r_sum, r_all) else (G if cc == 3 else T)
+            if cc in (4, 5, 6): c.number_format = NUM
+            if cc == 7: c.number_format = "0.0%"
+            if rr in (r_sum, r_all): c.fill = tot
+            if rr == r_rest: c.fill = warn
+    # доходы
+    ri = 3; inc_first = ri
+    ws.cell(ri, 9, "Продукция (всего)")
+    for c, h in ((10, 1), (11, 2)):
+        ws.cell(ri, c, inc_formula(h, "продукция"))
+    ws.cell(ri, 12, f"=J{ri}+K{ri}"); r_prod = ri; ri += 1
+    c0 = ri
+    for pat, nm in _RZ_CROPS:
+        ws.cell(ri, 9, "   " + nm)
+        for c, h in ((10, 1), (11, 2)):
+            ws.cell(ri, c, inc_formula(h, "продукция", pat))
+        ws.cell(ri, 12, f"=J{ri}+K{ri}"); ri += 1
+    ws.cell(ri, 9, "   прочая продукция")
+    for c in (10, 11):
+        ws.cell(ri, c, f"={CL(c)}{r_prod}-SUM({CL(c)}{c0}:{CL(c)}{ri - 1})")
+    ws.cell(ri, 12, f"=J{ri}+K{ri}"); ri += 1
+    o0 = ri
+    for kind, nm in (("внесено", "Наличная выручка (внесено на р/с)"), ("услуги", "Услуги"), ("прочие", "Прочие доходы"), ("субсидия", "Субсидии, гранты")):
+        ws.cell(ri, 9, nm)
+        for c, h in ((10, 1), (11, 2)):
+            ws.cell(ri, c, inc_formula(h, kind))
+        ws.cell(ri, 12, f"=J{ri}+K{ri}"); ri += 1
+    o1 = ri - 1
+    r_irest = ri; ws.cell(ri, 9, "Не отнесено к категориям"); ri += 1
+    r_iall = ri; ws.cell(ri, 9, "ДОХОДЫ ПО КУДиР (с субсидиями)")
+    for c, h in ((10, 1), (11, 2)):
+        L_ = info[h][1]
+        ws.cell(ri, c, f'=SUMIFS({col(h, "K")},{col(h, "D")},">0",{col(h, "E")},"<>Займ*")' + (f'+SUMIFS({col(h, "L")},{col(h, "D")},">0",{col(h, "E")},"<>Займ*")' if L_.get("L") else ""))
+    ws.cell(ri, 12, f"=J{ri}+K{ri}")
+    for c in (10, 11):
+        ws.cell(r_irest, c, f"={CL(c)}{r_iall}-{CL(c)}{r_prod}-SUM({CL(c)}{o0}:{CL(c)}{o1})")
+    ws.cell(r_irest, 12, f"=J{r_irest}+K{r_irest}")
+    for rr in range(inc_first, r_iall + 1):
+        ws.cell(rr, 13, f"=IF($L${r_iall}=0,0,L{rr}/$L${r_iall})")
+        for cc in range(9, 14):
+            c = ws.cell(rr, cc); c.border = box
+            c.font = B if rr in (r_prod, r_iall) else T
+            if cc in (10, 11, 12): c.number_format = NUM
+            if cc == 13: c.number_format = "0.0%"
+            if rr in (r_prod, r_iall): c.fill = tot
+            if rr == r_irest: c.fill = warn
+    n = r_all + 2
+    ws.cell(n, 2, "Как это работает: Книговод смотрит на колонки «Содержание операции» и «Расшифровка» каждой строки КУДиР и раскладывает суммы по категориям. "
+                  "Строки, которые не подошли ни к одной категории (например, внесённые вручную с непривычной формулировкой), попадают в «Не отнесено» — их стоит проверить.").font = G
+    ws.cell(n, 2).alignment = Alignment(wrap_text=True, vertical="top")
+    ws.merge_cells(start_row=n, end_row=n + 2, start_column=2, end_column=7)
+    for c, w in zip("ABCDEFGHIJKLM", (2, 40, 34, 15, 15, 15, 8, 3, 36, 15, 15, 15, 8)):
+        ws.column_dimensions[c].width = w
+    ws.freeze_panes = "A3"
+    return ws
+
+
+
 def update_razbivka(wb, base_path, items, skipped):
     """Дописывает новые строки в лист «Разбивка». Возвращает список сообщений (что внесено, что не получилось)."""
     name = next((n for n in wb.sheetnames if "разбив" in n.lower()), None)
     if not name:
         return []
     ws = wb[name]
+    if "пустой шаблон" in str(ws["A2"].value or "").lower():
+        return []
+    if "считается сама" in str(ws["B1"].value or "").lower():          # наш лист с формулами: сам пересчитывается из КУДиР, руками не правим
+        return []
     if str(ws["B2"].value or "").strip().upper() != "РАСХОДЫ" or "полугод" not in str(ws["D2"].value or "").lower():
         return ["Лист «Разбивка» устроен иначе, чем в КУДиР ЕСХН (например, у УСН) — его не трогаю."]
     notes = []
@@ -2435,6 +2972,39 @@ def template_selftest(path):
         return f"Не получилось внести тестовую строку ({type(e).__name__}: {e}).", None
 
 
+def make_example(dst):
+    """Пример КУДиР для знакомства: наш шаблон + две выдуманные операции (доход и расход) + лист «Разбивка». Возвращает текст ошибки или None."""
+    global RAZB_MODE
+    old_mode = RAZB_MODE
+    try:
+        ops = [dict(date="12.03.2026", debit=None, credit=Decimal("250000.00"), docno="101", doc_type="Платежное поручение", cp_inn="7700000001",
+                    cp_name="ООО ПРИМЕР-ПОКУПАТЕЛЬ", purpose="Оплата за пшеницу по договору 5 от 01.03.2026. НДС не облагается", bank="sber"),
+               dict(date="14.03.2026", debit=Decimal("48600.00"), credit=None, docno="102", doc_type="Платежное поручение", cp_inn="7700000002",
+                    cp_name="ООО ПРИМЕР-ЗАПЧАСТИ", purpose="Оплата за запчасти по счету 77 от 10.03.2026. НДС не облагается", bank="sber")]
+        items = []
+        for op in ops:
+            row, flags = classify(op, NamedRef({}), "sber")
+            if op["credit"]:
+                row.update(E="Признан доход: оплата с/х продукции (пшеница)", F="ООО Пример-Покупатель", H="пшеница", K=op["credit"], N=None)
+            else:
+                row.update(E="Признан материальный расход: оплата за запчасти", F="ООО Пример-Запчасти", H="запчасти")
+            items.append((op, row, []))
+        RAZB_MODE = True
+        ens_op = dict(date="20.03.2026", debit=Decimal("30000.00"), credit=None, docno="103", doc_type="Платежное поручение", cp_inn="7727406020",
+                      cp_name="Казначейство России (ФНС России)", purpose="Единый налоговый платёж. Пополнение ЕНС (пример)", bank="sber")
+        write_draft(items, [(ens_op, ENS_REASON)], str(dst), {}, {}, base=str(DATA_BUNDLED / "kudir_template.xlsx"), summaries=[])
+        wb = openpyxl.load_workbook(str(dst))
+        for n in ("Не вошло в черновик", "Замечания"):
+            if n in wb.sheetnames:
+                del wb[n]
+        wb.save(str(dst))
+        return None
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+    finally:
+        RAZB_MODE = old_mode
+
+
 MEMORY_DIR = DATA_DIR / "_память"           # платежи из выписок, по которым делались черновики: нужны, чтобы научиться на исправленном черновике
 
 
@@ -2515,22 +3085,26 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pdf", nargs="*", help="одна или несколько выписок (разных банков тоже можно)")
     ap.add_argument("--learn-names", nargs="+", metavar="КУДиР.xlsx", help="запомнить названия организаций из КУДиР (выписка не нужна)")
-    ap.add_argument("--kudir", metavar="КУДиР.xlsx", help="КУДиР фермера: в него дописываются новые строки (всё прежнее остаётся); "
+    ap.add_argument("--kudir", metavar="КУДиР.xlsx", help="КУДиР клиента: в него дописываются новые строки (всё прежнее остаётся); "
                     "заодно берутся прошлые записи, платежи, уже внесённые в него, пропускаются, база контрагентов пополняется")
     ap.add_argument("--learn", metavar="КУДиР.xlsx", help="пополнить справочник контрагентов из готового КУДиР")
     ap.add_argument("--check", metavar="КУДиР.xlsx", help="сверить результат с готовым КУДиР (для проверки точности)")
+    ap.add_argument("--razbivka", action="store_true", help="сделать лист «Разбивка» (или обновить ту, что уже есть в КУДиР)")
+    ap.add_argument("--no-razbivka", action="store_true", help="не делать и не обновлять «Разбивку»")
     ap.add_argument("--template", metavar="КУДиР.xlsx", help="в какой файл дописывать (по умолчанию — пустой kudir_template.xlsx)")
     ap.add_argument("--history", metavar="КУДиР.xlsx", help="КУДиР с прошлыми месяцами: нераспознанное заполняется по тому, как "
                     "контрагента записывали раньше (берутся только записи ДО даты выписки)")
     ap.add_argument("--existing", metavar="КУДиР.xlsx", help="платежи, которые уже есть в этом КУДиР (по № и сумме), в черновик не попадут")
     ap.add_argument("--spravka", nargs="+", metavar="справка.pdf", help="справка налоговой о принадлежности сумм ЕНП (КНД 1120502): строки «зачтено с ЕНС» "
                     "вносятся в КУДиР (нужен --kudir); выписка при этом не обязательна")
-    ap.add_argument("--farmer", metavar="ИМЯ", help="имя фермера: для него ведутся отдельные поправки к общей базе контрагентов")
+    ap.add_argument("--farmer", metavar="ИМЯ", help="имя клиента: для него ведутся отдельные поправки к общей базе контрагентов")
     ap.add_argument("--learn-draft", nargs="+", metavar="черновик.xlsx", help="учиться на черновике, который человек исправил: платежи берутся из памяти программы "
                     "(сохраняются при каждом черновике), правки сравниваются с тем, что написала программа")
     ap.add_argument("--only-learn", action="store_true", help="только пополнить базу контрагентов из КУДиР (нужен --learn), черновик не делать")
     ap.add_argument("-o", "--out", help="куда сохранить результат")
     a = ap.parse_args(argv)
+    global RAZB_MODE
+    RAZB_MODE = True if a.razbivka else (False if a.no_razbivka else None)
     if a.kudir:
         a.learn, a.history, a.existing, a.template = a.learn or a.kudir, a.history or a.kudir, a.existing or a.kudir, a.template or a.kudir
 
@@ -2554,7 +3128,7 @@ def main(argv=None):
     if not a.pdf and not a.spravka:
         ap.error("укажи выписку или справку ЕНС (или --learn-names КУДиР.xlsx)")
     if a.spravka and not (a.kudir or a.existing):
-        ap.error("для справки ЕНС нужен КУДиР фермера (--kudir): без него не понять, что уже внесено")
+        ap.error("для справки ЕНС нужен КУДиР клиента (--kudir): без него не понять, что уже внесено")
     stmts, all_ops, own_inns = [], [], set()
     for path in a.pdf:
         try:
@@ -2581,7 +3155,7 @@ def main(argv=None):
         save_rules(a.farmer, rules)
         if a.only_learn:
             if a.farmer:
-                print(f"• Правки бухгалтера: запомнила новых или изменённых правил — {len(changed)} (всего у фермера «{a.farmer}»: {len(rules)}).")
+                print(f"• Правки бухгалтера: запомнила новых или изменённых правил — {len(changed)} (всего у клиента «{a.farmer}»: {len(rules)}).")
                 for _, was, now in changed[:15]:
                     print(f"    программа писала «{was}» → бухгалтер пишет «{now}»")
                 if not changed:

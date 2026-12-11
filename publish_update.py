@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FILES = ["app.py", "statement_to_kudir.py", "updater.py", "kudir_template.xlsx"]
+FILES = ["app.py", "statement_to_kudir.py", "updater.py", "kudir_template.xlsx", "kudir_template_nds.xlsx"]
 
 
 def main():

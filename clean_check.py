@@ -40,7 +40,7 @@ def collect_secrets(data_dirs):
                         names.add(v)
             elif isinstance(js, list):
                 names |= {x for x in js if isinstance(x, str) and _secret(x)}
-        for sub in ("КУДиР фермеров", "farmers", "rules"):          # имена фермеров из названий файлов
+        for sub in ("КУДиР клиентов", "КУДиР фермеров", "Книги", "farmers", "rules"):          # имена фермеров из названий файлов
             for f in (d / sub).rglob("*") if (d / sub).exists() else []:
                 if f.is_file() and f.suffix in (".xlsx", ".json") and not f.name.startswith(("~", ".")):
                     stem = f.stem

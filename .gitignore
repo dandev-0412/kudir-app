@@ -9,7 +9,9 @@ tests/data/
 *.pdf
 *.xlsx
 !kudir_template.xlsx
+!kudir_template_nds.xlsx
 .venv/
 .venv_build/
 build/
 dist/
+Книги/

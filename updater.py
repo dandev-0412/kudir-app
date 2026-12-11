@@ -12,10 +12,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 REPO = "dandev-0412/kudir-app"            # "владелец/репозиторий" на GitHub; пусто — проверка обновлений выключена
 CODE_FILES = ("app.py", "statement_to_kudir.py", "updater.py")     # что входит в обновление кода
-DATA_FILES = ("kudir_template.xlsx",)                                # пустой шаблон КУДиР — тоже обновляется
+DATA_FILES = ("kudir_template.xlsx", "kudir_template_nds.xlsx")                                # пустой шаблон КУДиР — тоже обновляется
 
 
 def data_dir():
@@ -101,7 +101,7 @@ def install(info):
         dest = base / info["version"]
         shutil.rmtree(dest, ignore_errors=True)
         tmp.rename(dest)
-        for f in DATA_FILES:                                  # пустой шаблон обновляем сразу (это не данные фермеров)
+        for f in DATA_FILES:                                  # пустой шаблон обновляем сразу (это не данные клиентов)
             if (dest / f).exists() and not (f == "kudir_template.xlsx" and (data_dir() / "template.custom").exists()):     # свой шаблон человека не затираем
                 shutil.copy(dest / f, data_dir() / f)
         (base / "current.json").write_text(json.dumps({"version": info["version"]}), encoding="utf-8")
